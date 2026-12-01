@@ -1,5 +1,6 @@
 package com.familyhub.display.ui
 
+import android.Manifest
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,6 +25,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.familyhub.display.data.AppContainer
+import com.familyhub.display.data.remote.WeatherService
 import com.familyhub.display.ui.calendar.CalendarScreen
 import com.familyhub.display.ui.chores.ChoresScreen
 import com.familyhub.display.ui.photos.PhotoSlideshowScreen
@@ -143,6 +145,26 @@ fun FamilyHubRoot(container: AppContainer) {
         contract = ActivityResultContracts.StartActivityForResult(),
     ) {
         mainViewModel.onConsentResult()
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { }
+
+    LaunchedEffect(settings.photoClockWeatherOverlay, settings.weatherCity) {
+        if (settings.photoClockWeatherOverlay &&
+            settings.weatherCity.isBlank() &&
+            !WeatherService.hasLocationPermission(context)
+        ) {
+            runCatching {
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                    ),
+                )
+            }
+        }
     }
 
     LaunchedEffect(mainState.pendingConsentIntent) {

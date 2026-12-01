@@ -1,5 +1,6 @@
 package com.familyhub.display.ui.photos
 
+import android.Manifest
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -47,6 +48,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -99,8 +101,29 @@ fun PhotoSlideshowScreen(
     }
 
     // Clock & Weather state for ambient overlay
+    val context = LocalContext.current
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var weather by remember { mutableStateOf<WeatherSnapshot?>(null) }
+    var permissionTick by remember { mutableIntStateOf(0) }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        permissionTick++
+    }
+
+    LaunchedEffect(showClockWeatherOverlay, weatherCity) {
+        if (showClockWeatherOverlay && weatherCity.isBlank() && !WeatherService.hasLocationPermission(context)) {
+            runCatching {
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                    ),
+                )
+            }
+        }
+    }
 
     LaunchedEffect(showClockWeatherOverlay) {
         if (!showClockWeatherOverlay) return@LaunchedEffect
@@ -110,11 +133,16 @@ fun PhotoSlideshowScreen(
         }
     }
 
-    LaunchedEffect(showClockWeatherOverlay, weatherCity) {
+    LaunchedEffect(showClockWeatherOverlay, weatherCity, permissionTick) {
         if (!showClockWeatherOverlay) return@LaunchedEffect
         while (true) {
-            weather = WeatherService.getWeather(weatherCity)
-            delay(30 * 60 * 1000L)
+            val fetched = WeatherService.getWeather(context, weatherCity)
+            if (fetched != null) {
+                weather = fetched
+                delay(30 * 60 * 1000L)
+            } else {
+                delay(8_000L)
+            }
         }
     }
 
@@ -275,18 +303,20 @@ private fun AmbientClockWeatherOverlay(
                 style = MaterialTheme.typography.titleMedium,
                 color = Color.White.copy(alpha = 0.9f),
             )
-            if (weather != null) {
-                Text(
-                    text = buildString {
+            Text(
+                text = if (weather != null) {
+                    buildString {
                         append("${weather.temperatureLabel} • ${weather.conditionLabel}")
                         if (weather.locationName.isNotBlank()) {
                             append(" • ${weather.locationName}")
                         }
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White.copy(alpha = 0.85f),
-                )
-            }
+                    }
+                } else {
+                    "Locating weather…"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.85f),
+            )
         }
     }
 }
