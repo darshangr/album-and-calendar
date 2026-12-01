@@ -39,6 +39,9 @@ interface CalendarEventDao {
     @Query("DELETE FROM calendar_events WHERE source = 'GOOGLE'")
     suspend fun deleteGoogleEvents()
 
+    @Query("DELETE FROM calendar_events WHERE source = 'ICS'")
+    suspend fun deleteIcsEvents()
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entities: List<CalendarEventEntity>)
 }
@@ -59,6 +62,27 @@ interface FamilyMemberDao {
 
     @Query("UPDATE calendar_events SET memberId = NULL WHERE memberId = :id")
     suspend fun clearMemberFromEvents(id: Long)
+
+    @Query("UPDATE chores SET memberId = NULL WHERE memberId = :id")
+    suspend fun clearMemberFromChores(id: Long)
+}
+
+@Dao
+interface ChoreDao {
+    @Query("SELECT * FROM chores ORDER BY id ASC")
+    fun observeAll(): Flow<List<ChoreEntity>>
+
+    @Query("SELECT * FROM chores WHERE id = :id")
+    suspend fun getById(id: Long): ChoreEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: ChoreEntity): Long
+
+    @Update
+    suspend fun update(entity: ChoreEntity)
+
+    @Query("DELETE FROM chores WHERE id = :id")
+    suspend fun deleteById(id: Long)
 }
 
 @Dao

@@ -19,6 +19,7 @@ enum class ContentSource {
     LOCAL,
     CLOUD,
     GOOGLE,
+    ICS,
 }
 
 data class CalendarEvent(
@@ -59,4 +60,18 @@ data class PhotoItem(
     val sortOrder: Int = 0,
     val source: ContentSource = ContentSource.LOCAL,
     val remoteId: String? = null,
+)
+
+enum class ChoreFrequency {
+    DAILY,
+    WEEKLY,
+}
+
+data class ChoreTask(
+    val id: Long = 0,
+    val title: String,
+    val memberId: Long? = null,
+    val points: Int = 1,
+    val frequency: ChoreFrequency = ChoreFrequency.DAILY,
+    val completedDates: Set<java.time.LocalDate> = emptySet(),
 )

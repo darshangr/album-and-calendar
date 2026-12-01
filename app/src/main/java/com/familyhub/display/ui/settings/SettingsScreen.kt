@@ -65,6 +65,7 @@ fun SettingsScreen(
     onAddMember: (String) -> Unit,
     onDeleteMember: (Long) -> Unit,
     onRecolorMember: (FamilyMember) -> Unit,
+    onTestReminder: () -> Unit = {},
 ) {
     var draft by remember(settings) { mutableStateOf(settings) }
     var newMemberName by remember { mutableStateOf("") }
@@ -91,7 +92,7 @@ fun SettingsScreen(
         ) {
             Spacer(Modifier.height(4.dp))
 
-            SectionTitle("Google account")
+            SectionTitle("Google account & two-way sync")
             if (googleAccount.isSignedIn) {
                 Text(
                     text = "Signed in as ${googleAccount.email ?: googleAccount.displayName ?: "Google account"}",
@@ -102,6 +103,20 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Two-way Google Calendar sync (push tablet edits to Google)",
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = draft.twoWayGoogleSync,
+                        onCheckedChange = { draft = draft.copy(twoWayGoogleSync = it) },
+                    )
+                }
                 OutlinedTextField(
                     value = draft.driveFolderId,
                     onValueChange = { draft = draft.copy(driveFolderId = it) },
@@ -134,10 +149,28 @@ fun SettingsScreen(
                 }
             }
 
+            SectionTitle("Apple iCloud / Outlook / Cozi calendars (.ics)")
+            OutlinedTextField(
+                value = draft.icsCalendarUrls,
+                onValueChange = { draft = draft.copy(icsCalendarUrls = it) },
+                label = { Text("iCalendar (.ics or webcal://) feed URLs (one per line)") },
+                placeholder = { Text("webcal://p12-caldav.icloud.com/published/2/…") },
+                minLines = 2,
+                maxLines = 5,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                text = "Paste shared .ics or webcal:// links from Apple iCloud, Microsoft Outlook, " +
+                    "Yahoo, or Cozi (one per line). Events merge directly onto the family calendar " +
+                    "with no backend required.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
             SectionTitle("Family members")
             Text(
-                text = "Add each family member. When adding an event you can assign it to a " +
-                    "member (color-coded) or leave it as a general/family event.",
+                text = "Add each family member. When adding an event or chore you can assign it to a " +
+                    "member (color-coded) or leave it as a general/family item.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -191,7 +224,42 @@ fun SettingsScreen(
                 }
             }
 
-            SectionTitle("Display behavior")
+            SectionTitle("Voice alerts & event reminders")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Speak upcoming event reminders aloud (TTS)")
+                Switch(
+                    checked = draft.voiceRemindersEnabled,
+                    onCheckedChange = { draft = draft.copy(voiceRemindersEnabled = it) },
+                )
+            }
+            Text("Remind before event starts: ${draft.reminderLeadMinutes} min")
+            Slider(
+                value = draft.reminderLeadMinutes.toFloat(),
+                onValueChange = { draft = draft.copy(reminderLeadMinutes = it.toInt()) },
+                valueRange = 5f..60f,
+                steps = 10,
+            )
+            OutlinedButton(
+                onClick = onTestReminder,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Test voice & screen reminder")
+            }
+
+            SectionTitle("Chores & rewards")
+            Text("Stars required per reward milestone: ${draft.choreRewardGoalPoints} ⭐")
+            Slider(
+                value = draft.choreRewardGoalPoints.toFloat(),
+                onValueChange = { draft = draft.copy(choreRewardGoalPoints = it.toInt()) },
+                valueRange = 5f..100f,
+                steps = 18,
+            )
+
+            SectionTitle("Display & photo frame")
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -218,6 +286,40 @@ fun SettingsScreen(
                 valueRange = 3f..60f,
                 steps = 57,
             )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Show clock, date & live weather on photo slideshow")
+                Switch(
+                    checked = draft.photoClockWeatherOverlay,
+                    onCheckedChange = { draft = draft.copy(photoClockWeatherOverlay = it) },
+                )
+            }
+            if (draft.photoClockWeatherOverlay) {
+                OutlinedTextField(
+                    value = draft.weatherCity,
+                    onValueChange = { draft = draft.copy(weatherCity = it) },
+                    label = { Text("Weather city (leave blank for auto-detect)") },
+                    placeholder = { Text("e.g. Chicago, Austin, Seattle") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Gentle photo zoom motion (Ken Burns effect)")
+                Switch(
+                    checked = draft.photoKenBurnsEnabled,
+                    onCheckedChange = { draft = draft.copy(photoKenBurnsEnabled = it) },
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

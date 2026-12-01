@@ -35,6 +35,8 @@ data class MainUiState(
         com.familyhub.display.data.google.GoogleAccountState(),
     val pendingConsentIntent: android.content.Intent? = null,
     val members: List<com.familyhub.display.data.model.FamilyMember> = emptyList(),
+    val chores: List<com.familyhub.display.data.model.ChoreTask> = emptyList(),
+    val activeReminderEvent: CalendarEvent? = null,
 )
 
 class MainViewModel(
@@ -48,6 +50,10 @@ class MainViewModel(
     // When true (a dialog/overlay is open, e.g. editing an event), the idle
     // timer must not switch to the photo slideshow and discard the user's work.
     private var modalOpen = false
+
+    private var reminderPoolEvents: List<CalendarEvent> = emptyList()
+    private val announcedReminderKeys = mutableSetOf<String>()
+    private val snoozedReminderUntil = mutableMapOf<String, Long>()
 
     init {
         viewModelScope.launch {
@@ -73,10 +79,104 @@ class MainViewModel(
         }
 
         viewModelScope.launch {
+            container.choreRepository.observeChores().collect { chores ->
+                _uiState.update { it.copy(chores = chores) }
+            }
+        }
+
+        viewModelScope.launch {
+            val today = LocalDate.now()
+            container.calendarRepository
+                .observeEventsForRange(today.minusDays(1), today.plusDays(3))
+                .collect { events ->
+                    reminderPoolEvents = events
+                }
+        }
+
+        viewModelScope.launch {
             if (container.googleAuthManager.getSignedInAccount() != null) {
                 syncNow()
             }
         }
+    }
+
+    fun toggleChore(chore: com.familyhub.display.data.model.ChoreTask) {
+        viewModelScope.launch {
+            container.choreRepository.toggleCompletedForPeriod(chore)
+        }
+    }
+
+    fun saveChore(chore: com.familyhub.display.data.model.ChoreTask) {
+        viewModelScope.launch {
+            container.choreRepository.upsert(chore)
+        }
+    }
+
+    fun deleteChore(choreId: Long) {
+        viewModelScope.launch {
+            container.choreRepository.delete(choreId)
+        }
+    }
+
+    /**
+     * Checks whether any timed event is entering its reminder window and, if so,
+     * sets [MainUiState.activeReminderEvent] and returns the newly triggered event
+     * so the host can speak it aloud via TTS.
+     */
+    fun checkUpcomingReminders(
+        nowMillis: Long = System.currentTimeMillis(),
+        isSleeping: Boolean = false,
+    ): CalendarEvent? {
+        if (isSleeping) return null
+        val leadMs = _uiState.value.settings.reminderLeadMinutes.coerceIn(1, 120) * 60_000L
+        val graceAfterStartMs = 2 * 60_000L
+
+        for (event in reminderPoolEvents) {
+            if (event.allDay) continue
+            val key = "${event.id}-${event.startEpochMillis}"
+            if (key in announcedReminderKeys) continue
+
+            val snoozedUntil = snoozedReminderUntil[key]
+            val due = if (snoozedUntil != null) {
+                nowMillis >= snoozedUntil && nowMillis <= event.startEpochMillis + 30 * 60_000L
+            } else {
+                nowMillis >= (event.startEpochMillis - leadMs) &&
+                    nowMillis <= (event.startEpochMillis + graceAfterStartMs)
+            }
+            if (due) {
+                announcedReminderKeys += key
+                snoozedReminderUntil.remove(key)
+                _uiState.update { it.copy(activeReminderEvent = event) }
+                return event
+            }
+        }
+        return null
+    }
+
+    fun dismissReminder() {
+        _uiState.update { it.copy(activeReminderEvent = null) }
+    }
+
+    fun snoozeReminder(minutes: Int = 5) {
+        val current = _uiState.value.activeReminderEvent ?: return
+        val key = "${current.id}-${current.startEpochMillis}"
+        announcedReminderKeys.remove(key)
+        snoozedReminderUntil[key] = System.currentTimeMillis() + minutes * 60_000L
+        _uiState.update { it.copy(activeReminderEvent = null) }
+    }
+
+    fun triggerTestReminder(): CalendarEvent {
+        val sample = CalendarEvent(
+            id = -1L,
+            title = "Emma - Piano Class",
+            notes = "Bring sheet music & water bottle",
+            type = com.familyhub.display.data.model.EventType.KIDS_CLASS,
+            startEpochMillis = System.currentTimeMillis() +
+                _uiState.value.settings.reminderLeadMinutes * 60_000L,
+            allDay = false,
+        )
+        _uiState.update { it.copy(activeReminderEvent = sample) }
+        return sample
     }
 
     fun addMember(name: String) {
@@ -158,7 +258,7 @@ class MainViewModel(
                             it.copy(
                                 isSyncing = false,
                                 pendingConsentIntent = error.consentIntent,
-                                syncMessage = "Approve Google Drive access to finish syncing photos.",
+                                syncMessage = "Approve Google Calendar & Drive permissions to finish syncing.",
                             )
                         }
                     } else {

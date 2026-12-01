@@ -5,6 +5,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -19,8 +21,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -35,21 +35,31 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.familyhub.display.data.model.ContentSource
 import com.familyhub.display.data.model.PhotoItem
+import com.familyhub.display.data.remote.WeatherService
+import com.familyhub.display.data.remote.WeatherSnapshot
 import com.familyhub.display.ui.viewmodel.PhotoViewModel
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 import kotlinx.coroutines.delay
 
@@ -57,17 +67,55 @@ import kotlinx.coroutines.delay
 fun PhotoSlideshowScreen(
     viewModel: PhotoViewModel,
     defaultDurationSeconds: Int,
+    showClockWeatherOverlay: Boolean = true,
+    kenBurnsEnabled: Boolean = true,
+    weatherCity: String = "",
     onDoubleTapToCalendar: () -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val photos = uiState.photos
     val currentPhoto = photos.getOrNull(uiState.currentIndex)
+    val durationSeconds = (currentPhoto?.displayDurationSeconds ?: defaultDurationSeconds).coerceAtLeast(3)
 
     LaunchedEffect(uiState.currentIndex, photos.size) {
         if (photos.isEmpty()) return@LaunchedEffect
-        val durationSeconds = currentPhoto?.displayDurationSeconds ?: defaultDurationSeconds
         delay(durationSeconds * 1000L)
         viewModel.advancePhoto()
+    }
+
+    // Gentle Ken Burns zoom effect per slide
+    val zoomAnim = remember { Animatable(1f) }
+    LaunchedEffect(uiState.currentIndex, kenBurnsEnabled, durationSeconds) {
+        zoomAnim.snapTo(1f)
+        if (kenBurnsEnabled) {
+            zoomAnim.animateTo(
+                targetValue = 1.07f,
+                animationSpec = tween(
+                    durationMillis = durationSeconds * 1000,
+                    easing = LinearEasing,
+                ),
+            )
+        }
+    }
+
+    // Clock & Weather state for ambient overlay
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var weather by remember { mutableStateOf<WeatherSnapshot?>(null) }
+
+    LaunchedEffect(showClockWeatherOverlay) {
+        if (!showClockWeatherOverlay) return@LaunchedEffect
+        while (true) {
+            nowMillis = System.currentTimeMillis()
+            delay(15_000L)
+        }
+    }
+
+    LaunchedEffect(showClockWeatherOverlay, weatherCity) {
+        if (!showClockWeatherOverlay) return@LaunchedEffect
+        while (true) {
+            weather = WeatherService.getWeather(weatherCity)
+            delay(30 * 60 * 1000L)
+        }
     }
 
     Box(
@@ -92,7 +140,7 @@ fun PhotoSlideshowScreen(
                     },
                 )
             }
-            .background(MaterialTheme.colorScheme.background),
+            .background(Color.Black),
     ) {
         if (photos.isEmpty()) {
             EmptyPhotosState(onAddPhoto = viewModel::showAddDialog)
@@ -102,29 +150,63 @@ fun PhotoSlideshowScreen(
                 animationSpec = tween(durationMillis = 700),
                 label = "photo_crossfade",
             ) { index ->
-                val photo = photos[index]
-                AsyncImage(
-                    model = photo.uri,
-                    contentDescription = photo.caption.ifBlank { "Family photo" },
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
+                val photo = photos.getOrNull(index) ?: return@Crossfade
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // Blurred ambient backdrop so portrait photos never leave harsh black bars
+                    AsyncImage(
+                        model = photo.uri,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .blur(28.dp),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.38f)),
+                    )
+                    // Foreground image with full framing + subtle Ken Burns motion
+                    AsyncImage(
+                        model = photo.uri,
+                        contentDescription = photo.caption.ifBlank { "Family photo" },
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val scale = if (kenBurnsEnabled) zoomAnim.value else 1f
+                                scaleX = scale
+                                scaleY = scale
+                            },
+                    )
+                }
+            }
+
+            if (showClockWeatherOverlay) {
+                AmbientClockWeatherOverlay(
+                    nowMillis = nowMillis,
+                    weather = weather,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(24.dp),
                 )
             }
 
             if (!currentPhoto?.caption.isNullOrBlank()) {
                 Card(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
+                        .align(Alignment.BottomEnd)
                         .padding(24.dp)
-                        .fillMaxWidth(0.7f),
+                        .fillMaxWidth(0.45f),
                     colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
+                        containerColor = Color.Black.copy(alpha = 0.65f),
                     ),
                 ) {
                     Text(
                         text = currentPhoto?.caption.orEmpty(),
                         modifier = Modifier.padding(16.dp),
-                        style = MaterialTheme.typography.titleLarge,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
                         textAlign = TextAlign.Center,
                     )
                 }
@@ -136,8 +218,9 @@ fun PhotoSlideshowScreen(
                     .align(Alignment.TopCenter)
                     .padding(top = 20.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f))
+                    .background(Color.Black.copy(alpha = 0.55f))
                     .padding(horizontal = 16.dp, vertical = 8.dp),
+                color = Color.White,
                 style = MaterialTheme.typography.labelLarge,
             )
         }
@@ -155,6 +238,60 @@ fun PhotoSlideshowScreen(
 }
 
 @Composable
+private fun AmbientClockWeatherOverlay(
+    nowMillis: Long,
+    weather: WeatherSnapshot?,
+    modifier: Modifier = Modifier,
+) {
+    val zoned = remember(nowMillis) {
+        Instant.ofEpochMilli(nowMillis).atZone(ZoneId.systemDefault())
+    }
+    val timeText = remember(zoned) {
+        zoned.format(DateTimeFormatter.ofPattern("h:mm a"))
+    }
+    val dateText = remember(zoned) {
+        zoned.format(DateTimeFormatter.ofPattern("EEEE, MMM d"))
+    }
+
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = Color.Black.copy(alpha = 0.58f),
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = timeText,
+                style = MaterialTheme.typography.headlineLarge,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
+            Text(
+                text = dateText,
+                style = MaterialTheme.typography.titleMedium,
+                color = Color.White.copy(alpha = 0.9f),
+            )
+            if (weather != null) {
+                Text(
+                    text = buildString {
+                        append("${weather.temperatureLabel} • ${weather.conditionLabel}")
+                        if (weather.locationName.isNotBlank()) {
+                            append(" • ${weather.locationName}")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.85f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun EmptyPhotosState(onAddPhoto: () -> Unit) {
     Column(
         modifier = Modifier
@@ -166,6 +303,7 @@ private fun EmptyPhotosState(onAddPhoto: () -> Unit) {
         Text(
             text = "Add photos to start the slideshow",
             style = MaterialTheme.typography.headlineSmall,
+            color = Color.White,
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(16.dp))

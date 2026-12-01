@@ -1,12 +1,17 @@
 package com.familyhub.display.data.repository
 
+import com.familyhub.display.data.google.GoogleCalendarSyncService
 import com.familyhub.display.data.local.CalendarEventDao
+import com.familyhub.display.data.local.ChoreDao
 import com.familyhub.display.data.local.PhotoItemDao
 import com.familyhub.display.data.local.toDomain
 import com.familyhub.display.data.local.toEntity
 import com.familyhub.display.data.model.CalendarEvent
+import com.familyhub.display.data.model.ChoreFrequency
+import com.familyhub.display.data.model.ChoreTask
 import com.familyhub.display.data.model.PhotoItem
 import com.familyhub.display.data.remote.CloudSyncService
+import com.familyhub.display.data.remote.IcsCalendarSyncService
 import com.familyhub.display.data.settings.SettingsRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -19,6 +24,8 @@ import java.time.ZoneId
 
 class CalendarRepository(
     private val dao: CalendarEventDao,
+    private val googleCalendarSyncService: GoogleCalendarSyncService? = null,
+    private val settingsRepository: SettingsRepository? = null,
 ) {
     fun observeAllEvents(): Flow<List<CalendarEvent>> =
         dao.observeAll().map { entities -> entities.map { it.toDomain() } }
@@ -40,16 +47,23 @@ class CalendarRepository(
     }
 
     suspend fun upsert(event: CalendarEvent): Long {
-        return if (event.id == 0L) {
+        val localId = if (event.id == 0L) {
             dao.insert(event.toEntity())
         } else {
             dao.update(event.toEntity())
             event.id
         }
+        val saved = event.copy(id = localId)
+        pushToGoogleIfEnabled(saved)
+        return localId
     }
 
     suspend fun delete(eventId: Long) {
+        val existing = dao.getById(eventId)?.toDomain()
         dao.deleteById(eventId)
+        if (existing != null && isTwoWayGoogleEnabled()) {
+            googleCalendarSyncService?.deleteEventFromGoogle(existing.remoteId)
+        }
     }
 
     /**
@@ -79,18 +93,21 @@ class CalendarRepository(
         if (base.recurrence == com.familyhub.display.data.model.EventRecurrence.NONE ||
             scope == com.familyhub.display.data.model.EditScope.ALL_EVENTS
         ) {
-            dao.update(base.copy(startEpochMillis = newStart, endEpochMillis = newEnd).toEntity())
+            val updated = base.copy(startEpochMillis = newStart, endEpochMillis = newEnd)
+            dao.update(updated.toEntity())
+            pushToGoogleIfEnabled(updated)
         } else {
             dao.update(base.copy(excludedDates = base.excludedDates + occurrenceDate).toEntity())
-            dao.insert(
-                base.copy(
-                    id = 0L,
-                    recurrence = com.familyhub.display.data.model.EventRecurrence.NONE,
-                    excludedDates = emptySet(),
-                    startEpochMillis = newStart,
-                    endEpochMillis = newEnd,
-                ).toEntity(),
+            val oneOff = base.copy(
+                id = 0L,
+                recurrence = com.familyhub.display.data.model.EventRecurrence.NONE,
+                excludedDates = emptySet(),
+                startEpochMillis = newStart,
+                endEpochMillis = newEnd,
+                remoteId = null,
             )
+            val newId = dao.insert(oneOff.toEntity())
+            pushToGoogleIfEnabled(oneOff.copy(id = newId))
         }
     }
 
@@ -126,23 +143,24 @@ class CalendarRepository(
             } else {
                 baseDate.atTime(editedEndTime).atZone(zoneId).toInstant().toEpochMilli()
             }
-            dao.update(
-                edited.copy(
-                    id = base.id,
-                    startEpochMillis = newStart,
-                    endEpochMillis = newEnd,
-                    excludedDates = base.excludedDates,
-                ).toEntity(),
+            val updated = edited.copy(
+                id = base.id,
+                startEpochMillis = newStart,
+                endEpochMillis = newEnd,
+                excludedDates = base.excludedDates,
             )
+            dao.update(updated.toEntity())
+            pushToGoogleIfEnabled(updated)
         } else {
             dao.update(base.copy(excludedDates = base.excludedDates + occurrenceDate).toEntity())
-            dao.insert(
-                edited.copy(
-                    id = 0L,
-                    recurrence = com.familyhub.display.data.model.EventRecurrence.NONE,
-                    excludedDates = emptySet(),
-                ).toEntity(),
+            val oneOff = edited.copy(
+                id = 0L,
+                recurrence = com.familyhub.display.data.model.EventRecurrence.NONE,
+                excludedDates = emptySet(),
+                remoteId = null,
             )
+            val newId = dao.insert(oneOff.toEntity())
+            pushToGoogleIfEnabled(oneOff.copy(id = newId))
         }
     }
 
@@ -157,10 +175,30 @@ class CalendarRepository(
             scope == com.familyhub.display.data.model.EditScope.ALL_EVENTS
         ) {
             dao.deleteById(occurrence.id)
+            if (base != null && isTwoWayGoogleEnabled()) {
+                googleCalendarSyncService?.deleteEventFromGoogle(base.remoteId)
+            }
             return
         }
         val occurrenceDate = Instant.ofEpochMilli(occurrence.startEpochMillis).atZone(zoneId).toLocalDate()
         dao.update(base.copy(excludedDates = base.excludedDates + occurrenceDate).toEntity())
+    }
+
+    private suspend fun isTwoWayGoogleEnabled(): Boolean {
+        return settingsRepository?.settings?.first()?.twoWayGoogleSync ?: false
+    }
+
+    private suspend fun pushToGoogleIfEnabled(event: CalendarEvent) {
+        if (!isTwoWayGoogleEnabled()) return
+        val remoteId = googleCalendarSyncService?.pushEventToGoogle(event) ?: return
+        if (remoteId != event.remoteId && event.id != 0L) {
+            dao.update(
+                event.copy(
+                    remoteId = remoteId,
+                    source = com.familyhub.display.data.model.ContentSource.GOOGLE,
+                ).toEntity(),
+            )
+        }
     }
 
     suspend fun replaceCloudEvents(events: List<CalendarEvent>) {
@@ -170,6 +208,11 @@ class CalendarRepository(
 
     suspend fun replaceGoogleEvents(events: List<CalendarEvent>) {
         dao.deleteGoogleEvents()
+        dao.insertAll(events.map { it.toEntity() })
+    }
+
+    suspend fun replaceIcsEvents(events: List<CalendarEvent>) {
+        dao.deleteIcsEvents()
         dao.insertAll(events.map { it.toEntity() })
     }
 
@@ -249,7 +292,58 @@ class MemberRepository(
 
     suspend fun delete(memberId: Long) {
         dao.clearMemberFromEvents(memberId)
+        dao.clearMemberFromChores(memberId)
         dao.deleteById(memberId)
+    }
+}
+
+class ChoreRepository(
+    private val dao: ChoreDao,
+) {
+    fun observeChores(): Flow<List<ChoreTask>> =
+        dao.observeAll().map { entities -> entities.map { it.toDomain() } }
+
+    suspend fun upsert(chore: ChoreTask): Long {
+        val entity = chore.toEntity()
+        return if (chore.id == 0L) {
+            dao.insert(entity)
+        } else {
+            dao.update(entity)
+            chore.id
+        }
+    }
+
+    suspend fun delete(choreId: Long) {
+        dao.deleteById(choreId)
+    }
+
+    suspend fun toggleCompletedForPeriod(chore: ChoreTask, today: LocalDate = LocalDate.now()) {
+        val updatedDates = if (isCompletedInCurrentPeriod(chore, today)) {
+            when (chore.frequency) {
+                ChoreFrequency.DAILY -> chore.completedDates - today
+                ChoreFrequency.WEEKLY -> {
+                    val weekStart = today.minusDays((today.dayOfWeek.value % 7).toLong())
+                    val weekEnd = weekStart.plusDays(7)
+                    chore.completedDates.filterNot { !it.isBefore(weekStart) && it.isBefore(weekEnd) }.toSet()
+                }
+            }
+        } else {
+            chore.completedDates + today
+        }
+        dao.update(chore.copy(completedDates = updatedDates).toEntity())
+    }
+
+    companion object {
+        fun isCompletedInCurrentPeriod(chore: ChoreTask, today: LocalDate = LocalDate.now()): Boolean {
+            return when (chore.frequency) {
+                ChoreFrequency.DAILY -> today in chore.completedDates
+                ChoreFrequency.WEEKLY -> {
+                    val weekStart = today.minusDays((today.dayOfWeek.value % 7).toLong())
+                    val weekEnd = weekStart.plusDays(7)
+                    chore.completedDates.any { !it.isBefore(weekStart) && it.isBefore(weekEnd) }
+                }
+            }
+        }
     }
 }
 
@@ -290,16 +384,35 @@ class SyncRepository(
     private val googleAuthManager: com.familyhub.display.data.google.GoogleAuthManager,
     private val googleCalendarSyncService: com.familyhub.display.data.google.GoogleCalendarSyncService,
     private val googleDriveSyncService: com.familyhub.display.data.google.GoogleDriveSyncService,
+    private val icsCalendarSyncService: IcsCalendarSyncService = IcsCalendarSyncService(),
 ) {
     // Ensures only one sync runs at a time (auto-sync on launch must not race a
     // manual "Sync now"), which otherwise corrupts the shared photo cache.
     private val syncMutex = Mutex()
 
     suspend fun syncNow(): Result<SyncSummary> = syncMutex.withLock {
+        val settings = settingsRepository.settings.first()
         if (googleAuthManager.getSignedInAccount() != null) {
             syncFromGoogle()
+        } else if (settings.icsCalendarUrls.isNotBlank() && settings.cloudBaseUrl.isBlank()) {
+            syncIcsOnly()
         } else {
             syncFromCloud().map { SyncSummary(source = SyncSource.CUSTOM_CLOUD) }
+        }
+    }
+
+    private suspend fun syncIcsOnly(): Result<SyncSummary> {
+        return runCatching {
+            val settings = settingsRepository.settings.first()
+            val icsEvents = icsCalendarSyncService.fetchEvents(settings.icsCalendarUrls)
+            calendarRepository.replaceIcsEvents(icsEvents)
+            settingsRepository.update { current ->
+                current.copy(lastSyncEpochMillis = System.currentTimeMillis())
+            }
+            SyncSummary(
+                source = SyncSource.GOOGLE,
+                eventCount = icsEvents.size,
+            )
         }
     }
 
@@ -319,11 +432,24 @@ class SyncRepository(
             try {
                 val events = googleCalendarSyncService.fetchEvents()
                 calendarRepository.replaceGoogleEvents(events)
-                eventCount = events.size
+                eventCount += events.size
             } catch (e: com.familyhub.display.data.google.GoogleConsentRequiredException) {
                 throw e
             } catch (e: Exception) {
                 calendarError = e.message ?: "Calendar sync failed"
+            }
+
+            if (settings.icsCalendarUrls.isNotBlank()) {
+                try {
+                    val icsEvents = icsCalendarSyncService.fetchEvents(settings.icsCalendarUrls)
+                    calendarRepository.replaceIcsEvents(icsEvents)
+                    eventCount += icsEvents.size
+                } catch (e: Exception) {
+                    val msg = "ICS: ${e.message ?: "failed"}"
+                    calendarError = if (calendarError == null) msg else "$calendarError ($msg)"
+                }
+            } else {
+                calendarRepository.replaceIcsEvents(emptyList())
             }
 
             if (settings.driveFolderId.isBlank()) {
@@ -343,7 +469,7 @@ class SyncRepository(
                 }
             }
 
-            if (calendarError != null && photosError != null) {
+            if (calendarError != null && photosError != null && eventCount == 0) {
                 throw IllegalStateException("Calendar: $calendarError  •  Photos: $photosError")
             }
 
@@ -372,6 +498,13 @@ class SyncRepository(
             val (events, photos) = service.fetchRemoteContent()
             calendarRepository.replaceCloudEvents(events)
             photoRepository.replaceCloudPhotos(photos)
+
+            if (settings.icsCalendarUrls.isNotBlank()) {
+                runCatching {
+                    val icsEvents = icsCalendarSyncService.fetchEvents(settings.icsCalendarUrls)
+                    calendarRepository.replaceIcsEvents(icsEvents)
+                }
+            }
 
             settingsRepository.update { current ->
                 current.copy(lastSyncEpochMillis = System.currentTimeMillis())
