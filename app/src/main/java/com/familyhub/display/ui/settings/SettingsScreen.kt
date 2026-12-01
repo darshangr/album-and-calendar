@@ -19,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -30,24 +31,30 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.familyhub.display.data.google.GoogleAccountState
 import com.familyhub.display.data.model.FamilyMember
+import com.familyhub.display.data.remote.WeatherResult
+import com.familyhub.display.data.remote.WeatherService
 import com.familyhub.display.data.settings.AppSettings
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -58,7 +65,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onSave: (AppSettings) -> Unit,
     onSync: () -> Unit,
-    onSwitchToPhotosNow: () -> Unit,
+    onSwitchToPhotosNow: (AppSettings) -> Unit,
     onSignInWithGoogle: () -> Unit,
     onSignOutGoogle: () -> Unit,
     onLockToApp: () -> Unit,
@@ -67,15 +74,44 @@ fun SettingsScreen(
     onRecolorMember: (FamilyMember) -> Unit,
     onTestReminder: () -> Unit = {},
 ) {
-    var draft by remember(settings) { mutableStateOf(settings) }
+    // Not keyed on `settings`: background writes (e.g. lastSyncEpochMillis after a sync) must not wipe unsaved edits.
+    var draft by remember { mutableStateOf(settings) }
     var newMemberName by remember { mutableStateOf("") }
+    var showDiscardDialog by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var weatherCheckMessage by remember { mutableStateOf<String?>(null) }
+    var isCheckingWeather by remember { mutableStateOf(false) }
+
+    val pendingSettings = draft.copy(lastSyncEpochMillis = settings.lastSyncEpochMillis)
+    val hasUnsavedChanges = pendingSettings != settings
+
+    if (showDiscardDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            title = { Text("Save changes?") },
+            text = { Text("You have unsaved settings changes.") },
+            confirmButton = {
+                Button(onClick = {
+                    showDiscardDialog = false
+                    onSave(pendingSettings)
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showDiscardDialog = false
+                    onBack()
+                }) { Text("Discard") }
+            },
+        )
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Settings") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = { if (hasUnsavedChanges) showDiscardDialog = true else onBack() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -307,6 +343,43 @@ fun SettingsScreen(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        enabled = !isCheckingWeather,
+                        onClick = {
+                            isCheckingWeather = true
+                            weatherCheckMessage = "Checking…"
+                            scope.launch {
+                                weatherCheckMessage = when (
+                                    val result = WeatherService.fetchWeather(context, draft.weatherCity)
+                                ) {
+                                    is WeatherResult.Success -> with(result.snapshot) {
+                                        "✓ $temperatureLabel • $conditionLabel" +
+                                            if (locationName.isNotBlank()) " • $locationName" else ""
+                                    }
+                                    is WeatherResult.Failure -> "✗ ${result.reason}"
+                                }
+                                isCheckingWeather = false
+                            }
+                        },
+                    ) {
+                        Text("Check weather")
+                    }
+                    weatherCheckMessage?.let { message ->
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (message.startsWith("✗")) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
             }
 
             Row(
@@ -418,8 +491,8 @@ fun SettingsScreen(
                 steps = 22,
             )
 
-            if (draft.lastSyncEpochMillis > 0L) {
-                val formatted = Instant.ofEpochMilli(draft.lastSyncEpochMillis)
+            if (settings.lastSyncEpochMillis > 0L) {
+                val formatted = Instant.ofEpochMilli(settings.lastSyncEpochMillis)
                     .atZone(ZoneId.systemDefault())
                     .format(DateTimeFormatter.ofPattern("MMM d, yyyy h:mm a"))
                 Text(
@@ -434,14 +507,14 @@ fun SettingsScreen(
             }
 
             Button(
-                onClick = onSwitchToPhotosNow,
+                onClick = { onSwitchToPhotosNow(pendingSettings) },
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Switch to photos now")
+                Text("Save & switch to photos")
             }
 
             Button(
-                onClick = { onSave(draft) },
+                onClick = { onSave(pendingSettings) },
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Save settings")

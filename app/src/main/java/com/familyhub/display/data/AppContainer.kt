@@ -26,7 +26,7 @@ import java.time.ZoneId
 class AppContainer(context: Context) {
     private val database = FamilyHubDatabase.getInstance(context)
 
-    private val appContext = context.applicationContext
+    val appContext: Context = context.applicationContext
 
     val settingsRepository = SettingsRepository(context)
     val googleAuthManager = GoogleAuthManager(context)

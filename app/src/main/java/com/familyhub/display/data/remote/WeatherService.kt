@@ -11,6 +11,7 @@ import android.os.CancellationSignal
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -18,10 +19,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.time.ZoneId
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
@@ -32,20 +37,25 @@ data class WeatherSnapshot(
     val fetchedAtMillis: Long = System.currentTimeMillis(),
 )
 
+sealed interface WeatherResult {
+    data class Success(val snapshot: WeatherSnapshot) : WeatherResult
+    data class Failure(val reason: String) : WeatherResult
+}
+
+private class WeatherFetchException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
 object WeatherService {
     private const val TAG = "WeatherService"
-    private const val CACHE_TTL_MS = 30 * 60 * 1000L
+    private const val DEVICE_LOCATION_TIMEOUT_MS = 6_000L
+    private const val GEOCODER_TIMEOUT_MS = 4_000L
 
+    // callTimeout bounds the whole request (DNS + connect + TLS + body); connect/read alone do not cover DNS.
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
-
-    @Volatile
-    private var cachedKey: String? = null
-
-    @Volatile
-    private var cachedSnapshot: WeatherSnapshot? = null
 
     fun hasLocationPermission(context: Context): Boolean {
         val fine = ContextCompat.checkSelfPermission(
@@ -59,24 +69,17 @@ object WeatherService {
         return fine || coarse
     }
 
-    suspend fun getWeather(context: Context, cityQuery: String): WeatherSnapshot? = withContext(Dispatchers.IO) {
-        val normalizedQuery = cityQuery.trim()
-        val hasPerm = hasLocationPermission(context)
-        val cacheKey = "$normalizedQuery|perm=$hasPerm"
-        val now = System.currentTimeMillis()
-        val existing = cachedSnapshot
-        if (existing != null && cachedKey == cacheKey && (now - existing.fetchedAtMillis) < CACHE_TTL_MS) {
-            return@withContext existing
-        }
-
-        runCatching {
-            val resolved: Triple<Double, Double, String> = if (normalizedQuery.isNotEmpty()) {
-                geocodeCity(normalizedQuery) ?: return@runCatching null
+    suspend fun fetchWeather(context: Context, cityQuery: String): WeatherResult = withContext(Dispatchers.IO) {
+        val query = cityQuery.trim()
+        try {
+            val resolved = if (query.isNotEmpty()) {
+                geocodeCity(query) ?: return@withContext WeatherResult.Failure(
+                    "City \"$query\" not found — try e.g. \"Houston\" or \"Houston, TX\"",
+                )
             } else {
-                locateFromDevice(context)
-                    ?: locateByIp()
-                    ?: locateByTimezone()
-                    ?: return@runCatching null
+                resolveAutoLocation(context) ?: return@withContext WeatherResult.Failure(
+                    "Couldn't detect location — enter a city in Settings",
+                )
             }
             val (lat, lon, resolvedName) = resolved
 
@@ -91,24 +94,37 @@ object WeatherService {
                 lon,
                 unitParam,
             )
-
-            val json = httpGetJson(url) ?: return@runCatching null
-            val current = json.optJSONObject("current") ?: return@runCatching null
+            val current = httpGetJson(url).optJSONObject("current")
+                ?: return@withContext WeatherResult.Failure("Weather service returned no current conditions")
             val temp = current.optDouble("temperature_2m", Double.NaN)
-            if (temp.isNaN()) return@runCatching null
-            val code = current.optInt("weather_code", 0)
-
-            WeatherSnapshot(
-                temperatureLabel = "${temp.roundToInt()}$unitSuffix",
-                conditionLabel = wmoCodeToLabel(code),
-                locationName = resolvedName,
-            ).also {
-                cachedKey = cacheKey
-                cachedSnapshot = it
+            if (temp.isNaN()) {
+                return@withContext WeatherResult.Failure("Weather service returned no temperature")
             }
-        }.onFailure { e ->
-            Log.w(TAG, "Failed to fetch weather", e)
-        }.getOrNull()
+
+            WeatherResult.Success(
+                WeatherSnapshot(
+                    temperatureLabel = "${temp.roundToInt()}$unitSuffix",
+                    conditionLabel = wmoCodeToLabel(current.optInt("weather_code", 0)),
+                    locationName = resolvedName,
+                ),
+            )
+        } catch (e: WeatherFetchException) {
+            Log.w(TAG, "Weather fetch failed: ${e.message}", e.cause)
+            WeatherResult.Failure(e.message ?: "Weather unavailable")
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Log.w(TAG, "Weather fetch failed", e)
+            WeatherResult.Failure("Weather unavailable (${e.javaClass.simpleName})")
+        }
+    }
+
+    private suspend fun resolveAutoLocation(context: Context): Triple<Double, Double, String>? {
+        withTimeoutOrNull(DEVICE_LOCATION_TIMEOUT_MS) { locateFromDevice(context) }?.let { return it }
+        runCatching { locateByIp() }
+            .onFailure { Log.w(TAG, "IP geolocation failed: ${it.message}") }
+            .getOrNull()
+            ?.let { return it }
+        return locateByTimezone()
     }
 
     @SuppressLint("MissingPermission")
@@ -124,7 +140,6 @@ object WeatherService {
             LocationManager.PASSIVE_PROVIDER,
         )
 
-        // 1. Check cached last-known locations across all providers first
         var bestLocation: Location? = null
         for (provider in providers) {
             val loc = runCatching { locationManager.getLastKnownLocation(provider) }.getOrNull() ?: continue
@@ -133,13 +148,12 @@ object WeatherService {
             }
         }
 
-        // 2. If no last-known location is available, request a fresh fix with a 5s timeout
         if (bestLocation == null) {
             val activeProvider = providers.firstOrNull { provider ->
                 runCatching { locationManager.isProviderEnabled(provider) }.getOrDefault(false)
             }
             if (activeProvider != null) {
-                bestLocation = withTimeoutOrNull(5_000L) {
+                bestLocation = withTimeoutOrNull(4_000L) {
                     requestCurrentLocation(context, locationManager, activeProvider)
                 }
             }
@@ -173,17 +187,13 @@ object WeatherService {
     }
 
     @Suppress("DEPRECATION")
-    private fun reverseGeocodeCity(context: Context, lat: Double, lon: Double): String {
-        val fromGeocoder = runCatching {
-            if (Geocoder.isPresent()) {
-                val addresses = Geocoder(context, Locale.getDefault()).getFromLocation(lat, lon, 1)
-                val first = addresses?.firstOrNull()
-                first?.locality ?: first?.subAdminArea ?: first?.adminArea
-            } else {
-                null
-            }
-        }.getOrNull()
-
+    private suspend fun reverseGeocodeCity(context: Context, lat: Double, lon: Double): String {
+        // Geocoder.getFromLocation blocks and ignores interruption, so it runs on a detached thread.
+        val fromGeocoder = blockingWithTimeout(GEOCODER_TIMEOUT_MS) {
+            if (!Geocoder.isPresent()) return@blockingWithTimeout null
+            val first = Geocoder(context, Locale.getDefault()).getFromLocation(lat, lon, 1)?.firstOrNull()
+            first?.locality ?: first?.subAdminArea ?: first?.adminArea
+        }
         if (!fromGeocoder.isNullOrBlank()) return fromGeocoder
 
         return runCatching {
@@ -194,84 +204,109 @@ object WeatherService {
                 lon,
             )
             val json = httpGetJson(url)
-            json?.optString("city")?.takeIf { it.isNotBlank() }
-                ?: json?.optString("locality")?.takeIf { it.isNotBlank() }
-                ?: json?.optString("principalSubdivision").orEmpty()
+            json.optString("city").takeIf { it.isNotBlank() }
+                ?: json.optString("locality").takeIf { it.isNotBlank() }
+                ?: json.optString("principalSubdivision")
         }.getOrDefault("")
     }
 
     private fun geocodeCity(query: String): Triple<Double, Double, String>? {
-        val encoded = URLEncoder.encode(query, "UTF-8")
+        // Open-Meteo matches on the place name only, so "Houston, TX" must be searched as "Houston".
+        val namePart = query.substringBefore(',').trim().ifEmpty { query }
+        val encoded = URLEncoder.encode(namePart, "UTF-8")
         // SECURITY-REVIEW: External HTTPS call to Open-Meteo geocoding with URL-encoded city query
-        val url = "https://geocoding-api.open-meteo.com/v1/search?name=$encoded&count=1&language=en&format=json"
-        val json = httpGetJson(url) ?: return null
-        val results = json.optJSONArray("results") ?: return null
+        val url = "https://geocoding-api.open-meteo.com/v1/search?name=$encoded&count=10&language=en&format=json"
+        val results = httpGetJson(url).optJSONArray("results") ?: return null
         if (results.length() == 0) return null
-        val first = results.optJSONObject(0) ?: return null
-        val lat = first.optDouble("latitude", Double.NaN)
-        val lon = first.optDouble("longitude", Double.NaN)
+
+        val qualifier = query.substringAfter(',', "").trim().lowercase(Locale.US)
+        val candidates = (0 until results.length()).mapNotNull { results.optJSONObject(it) }
+        val best = candidates.firstOrNull { candidate ->
+            qualifier.isNotEmpty() && listOf("admin1", "country", "country_code").any { key ->
+                val value = candidate.optString(key).lowercase(Locale.US)
+                value.isNotEmpty() && (value == qualifier || value.startsWith(qualifier) || US_STATE_CODES[qualifier] == value)
+            }
+        } ?: candidates.first()
+
+        val lat = best.optDouble("latitude", Double.NaN)
+        val lon = best.optDouble("longitude", Double.NaN)
         if (lat.isNaN() || lon.isNaN()) return null
-        val name = first.optString("name", query)
-        return Triple(lat, lon, name)
+        return Triple(lat, lon, best.optString("name", namePart))
     }
 
     private fun locateByIp(): Triple<Double, Double, String>? {
-        // Provider 1: BigDataCloud client geolocation
         runCatching {
             val json = httpGetJson("https://api.bigdatacloud.net/data/reverse-geocode-client?localityLanguage=en")
-            if (json != null) {
-                val lat = json.optDouble("latitude", Double.NaN)
-                val lon = json.optDouble("longitude", Double.NaN)
-                val city = json.optString("city").ifBlank { json.optString("locality") }
-                if (!lat.isNaN() && !lon.isNaN()) return Triple(lat, lon, city)
-            }
+            val lat = json.optDouble("latitude", Double.NaN)
+            val lon = json.optDouble("longitude", Double.NaN)
+            val city = json.optString("city").ifBlank { json.optString("locality") }
+            if (!lat.isNaN() && !lon.isNaN()) return Triple(lat, lon, city)
         }
 
-        // Provider 2: GeoJS
         runCatching {
             val json = httpGetJson("https://get.geojs.io/v1/ip/geo.json")
-            if (json != null) {
-                val lat = json.optString("latitude").toDoubleOrNull()
-                val lon = json.optString("longitude").toDoubleOrNull()
-                val city = json.optString("city", "")
-                if (lat != null && lon != null) return Triple(lat, lon, city)
-            }
+            val lat = json.optString("latitude").toDoubleOrNull()
+            val lon = json.optString("longitude").toDoubleOrNull()
+            if (lat != null && lon != null) return Triple(lat, lon, json.optString("city", ""))
         }
 
-        // Provider 3: ipwho.is
-        runCatching {
-            val json = httpGetJson("https://ipwho.is/")
-            if (json != null && json.optBoolean("success", true)) {
-                val lat = json.optDouble("latitude", Double.NaN)
-                val lon = json.optDouble("longitude", Double.NaN)
-                val city = json.optString("city", "")
-                if (!lat.isNaN() && !lon.isNaN()) return Triple(lat, lon, city)
-            }
+        val json = httpGetJson("https://ipwho.is/")
+        if (json.optBoolean("success", true)) {
+            val lat = json.optDouble("latitude", Double.NaN)
+            val lon = json.optDouble("longitude", Double.NaN)
+            if (!lat.isNaN() && !lon.isNaN()) return Triple(lat, lon, json.optString("city", ""))
         }
-
         return null
     }
 
     private fun locateByTimezone(): Triple<Double, Double, String>? {
-        val tzId = ZoneId.systemDefault().id
-        val tzCity = tzId.substringAfterLast('/', "").replace('_', ' ').trim()
+        val tzCity = ZoneId.systemDefault().id.substringAfterLast('/', "").replace('_', ' ').trim()
         if (tzCity.isEmpty() || tzCity.equals("UTC", ignoreCase = true) || tzCity.equals("GMT", ignoreCase = true)) {
             return null
         }
         return geocodeCity(tzCity)
     }
 
-    private fun httpGetJson(url: String): JSONObject? {
+    private fun httpGetJson(url: String): JSONObject {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", "FamilyHub-Display/1.0")
+            .header("Accept", "application/json")
             .get()
             .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            val body = response.body?.string() ?: return null
-            return JSONObject(body)
+        val host = request.url.host
+        try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw WeatherFetchException("$host returned HTTP ${response.code}")
+                }
+                val body = response.body?.string().orEmpty()
+                return runCatching { JSONObject(body) }.getOrElse {
+                    throw WeatherFetchException("$host returned an unexpected response", it)
+                }
+            }
+        } catch (e: WeatherFetchException) {
+            throw e
+        } catch (e: UnknownHostException) {
+            throw WeatherFetchException("Can't reach $host — check Wi-Fi/DNS or ad-blocker", e)
+        } catch (e: SSLException) {
+            throw WeatherFetchException("Secure connection to $host failed — check date/time", e)
+        } catch (e: InterruptedIOException) {
+            throw WeatherFetchException("Timed out reaching $host", e)
+        } catch (e: IOException) {
+            throw WeatherFetchException("Network error reaching $host (${e.javaClass.simpleName})", e)
         }
+    }
+
+    private suspend fun <T> blockingWithTimeout(timeoutMs: Long, block: () -> T?): T? {
+        val result = CompletableDeferred<T?>()
+        Thread {
+            result.complete(runCatching(block).getOrNull())
+        }.apply {
+            isDaemon = true
+            name = "weather-geocoder"
+        }.start()
+        return withTimeoutOrNull(timeoutMs) { result.await() }
     }
 
     private fun wmoCodeToLabel(code: Int): String = when (code) {
@@ -285,4 +320,18 @@ object WeatherService {
         95, 96, 99 -> "Thunderstorm"
         else -> "Fair"
     }
+
+    private val US_STATE_CODES = mapOf(
+        "al" to "alabama", "ak" to "alaska", "az" to "arizona", "ar" to "arkansas", "ca" to "california",
+        "co" to "colorado", "ct" to "connecticut", "de" to "delaware", "fl" to "florida", "ga" to "georgia",
+        "hi" to "hawaii", "id" to "idaho", "il" to "illinois", "in" to "indiana", "ia" to "iowa",
+        "ks" to "kansas", "ky" to "kentucky", "la" to "louisiana", "me" to "maine", "md" to "maryland",
+        "ma" to "massachusetts", "mi" to "michigan", "mn" to "minnesota", "ms" to "mississippi",
+        "mo" to "missouri", "mt" to "montana", "ne" to "nebraska", "nv" to "nevada", "nh" to "new hampshire",
+        "nj" to "new jersey", "nm" to "new mexico", "ny" to "new york", "nc" to "north carolina",
+        "nd" to "north dakota", "oh" to "ohio", "ok" to "oklahoma", "or" to "oregon", "pa" to "pennsylvania",
+        "ri" to "rhode island", "sc" to "south carolina", "sd" to "south dakota", "tn" to "tennessee",
+        "tx" to "texas", "ut" to "utah", "vt" to "vermont", "va" to "virginia", "wa" to "washington",
+        "wv" to "west virginia", "wi" to "wisconsin", "wy" to "wyoming",
+    )
 }

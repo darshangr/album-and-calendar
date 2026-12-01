@@ -6,13 +6,19 @@ import androidx.lifecycle.viewModelScope
 import com.familyhub.display.data.AppContainer
 import com.familyhub.display.data.model.CalendarEvent
 import com.familyhub.display.data.model.PhotoItem
+import com.familyhub.display.data.remote.WeatherResult
+import com.familyhub.display.data.remote.WeatherService
+import com.familyhub.display.data.remote.WeatherSnapshot
 import com.familyhub.display.data.settings.AppSettings
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -37,7 +43,18 @@ data class MainUiState(
     val members: List<com.familyhub.display.data.model.FamilyMember> = emptyList(),
     val chores: List<com.familyhub.display.data.model.ChoreTask> = emptyList(),
     val activeReminderEvent: CalendarEvent? = null,
+    val weather: WeatherUiState = WeatherUiState(),
 )
+
+data class WeatherUiState(
+    val snapshot: WeatherSnapshot? = null,
+    val errorMessage: String? = null,
+    val isLoading: Boolean = false,
+)
+
+private const val WEATHER_REFRESH_MS = 30 * 60 * 1000L
+private const val WEATHER_RETRY_MIN_MS = 10_000L
+private const val WEATHER_RETRY_MAX_MS = 5 * 60 * 1000L
 
 class MainViewModel(
     private val container: AppContainer,
@@ -54,6 +71,9 @@ class MainViewModel(
     private var reminderPoolEvents: List<CalendarEvent> = emptyList()
     private val announcedReminderKeys = mutableSetOf<String>()
     private val snoozedReminderUntil = mutableMapOf<String, Long>()
+
+    private val weatherRefreshRequests = MutableStateFlow(0)
+    private var lastWeatherCity: String? = null
 
     init {
         viewModelScope.launch {
@@ -98,6 +118,55 @@ class MainViewModel(
                 syncNow()
             }
         }
+
+        viewModelScope.launch {
+            combine(
+                container.settingsRepository.settings
+                    .map { it.photoClockWeatherOverlay to it.weatherCity.trim() }
+                    .distinctUntilChanged(),
+                weatherRefreshRequests,
+            ) { config, _ -> config }
+                .collectLatest { (enabled, city) ->
+                    if (!enabled) return@collectLatest
+                    if (city != lastWeatherCity) {
+                        lastWeatherCity = city
+                        _uiState.update { it.copy(weather = WeatherUiState()) }
+                    }
+                    runWeatherLoop(city)
+                }
+        }
+    }
+
+    private suspend fun runWeatherLoop(city: String) {
+        var retryDelay = WEATHER_RETRY_MIN_MS
+        while (true) {
+            _uiState.update { it.copy(weather = it.weather.copy(isLoading = true)) }
+            when (val result = WeatherService.fetchWeather(container.appContext, city)) {
+                is WeatherResult.Success -> {
+                    _uiState.update {
+                        it.copy(weather = WeatherUiState(snapshot = result.snapshot))
+                    }
+                    retryDelay = WEATHER_RETRY_MIN_MS
+                    delay(WEATHER_REFRESH_MS)
+                }
+                is WeatherResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            weather = it.weather.copy(
+                                errorMessage = result.reason,
+                                isLoading = false,
+                            ),
+                        )
+                    }
+                    delay(retryDelay)
+                    retryDelay = (retryDelay * 2).coerceAtMost(WEATHER_RETRY_MAX_MS)
+                }
+            }
+        }
+    }
+
+    fun refreshWeather() {
+        weatherRefreshRequests.update { it + 1 }
     }
 
     fun toggleChore(chore: com.familyhub.display.data.model.ChoreTask) {

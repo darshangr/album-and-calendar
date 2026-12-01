@@ -149,7 +149,9 @@ fun FamilyHubRoot(container: AppContainer) {
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
-    ) { }
+    ) {
+        mainViewModel.refreshWeather()
+    }
 
     LaunchedEffect(settings.photoClockWeatherOverlay, settings.weatherCity) {
         if (settings.photoClockWeatherOverlay &&
@@ -214,7 +216,8 @@ fun FamilyHubRoot(container: AppContainer) {
                         overlay = OverlayScreen.NONE
                     },
                     onSync = mainViewModel::syncNow,
-                    onSwitchToPhotosNow = {
+                    onSwitchToPhotosNow = { updated ->
+                        mainViewModel.updateSettings { updated }
                         overlay = OverlayScreen.NONE
                         mainViewModel.switchToPhotos()
                     },
@@ -276,7 +279,7 @@ fun FamilyHubRoot(container: AppContainer) {
                             defaultDurationSeconds = mainState.settings.defaultPhotoDurationSeconds,
                             showClockWeatherOverlay = mainState.settings.photoClockWeatherOverlay,
                             kenBurnsEnabled = mainState.settings.photoKenBurnsEnabled,
-                            weatherCity = mainState.settings.weatherCity,
+                            weather = mainState.weather,
                             onDoubleTapToCalendar = mainViewModel::switchToCalendarFromDoubleTap,
                         )
                     }

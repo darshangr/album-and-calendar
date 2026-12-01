@@ -1,6 +1,5 @@
 package com.familyhub.display.ui.photos
 
-import android.Manifest
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -21,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -48,7 +48,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -56,9 +55,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.familyhub.display.data.model.ContentSource
 import com.familyhub.display.data.model.PhotoItem
-import com.familyhub.display.data.remote.WeatherService
-import com.familyhub.display.data.remote.WeatherSnapshot
 import com.familyhub.display.ui.viewmodel.PhotoViewModel
+import com.familyhub.display.ui.viewmodel.WeatherUiState
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -71,7 +69,7 @@ fun PhotoSlideshowScreen(
     defaultDurationSeconds: Int,
     showClockWeatherOverlay: Boolean = true,
     kenBurnsEnabled: Boolean = true,
-    weatherCity: String = "",
+    weather: WeatherUiState = WeatherUiState(),
     onDoubleTapToCalendar: () -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -100,49 +98,13 @@ fun PhotoSlideshowScreen(
         }
     }
 
-    // Clock & Weather state for ambient overlay
-    val context = LocalContext.current
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var weather by remember { mutableStateOf<WeatherSnapshot?>(null) }
-    var permissionTick by remember { mutableIntStateOf(0) }
-
-    val locationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions(),
-    ) {
-        permissionTick++
-    }
-
-    LaunchedEffect(showClockWeatherOverlay, weatherCity) {
-        if (showClockWeatherOverlay && weatherCity.isBlank() && !WeatherService.hasLocationPermission(context)) {
-            runCatching {
-                locationPermissionLauncher.launch(
-                    arrayOf(
-                        Manifest.permission.ACCESS_COARSE_LOCATION,
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                    ),
-                )
-            }
-        }
-    }
 
     LaunchedEffect(showClockWeatherOverlay) {
         if (!showClockWeatherOverlay) return@LaunchedEffect
         while (true) {
             nowMillis = System.currentTimeMillis()
             delay(15_000L)
-        }
-    }
-
-    LaunchedEffect(showClockWeatherOverlay, weatherCity, permissionTick) {
-        if (!showClockWeatherOverlay) return@LaunchedEffect
-        while (true) {
-            val fetched = WeatherService.getWeather(context, weatherCity)
-            if (fetched != null) {
-                weather = fetched
-                delay(30 * 60 * 1000L)
-            } else {
-                delay(8_000L)
-            }
         }
     }
 
@@ -268,7 +230,7 @@ fun PhotoSlideshowScreen(
 @Composable
 private fun AmbientClockWeatherOverlay(
     nowMillis: Long,
-    weather: WeatherSnapshot?,
+    weather: WeatherUiState,
     modifier: Modifier = Modifier,
 ) {
     val zoned = remember(nowMillis) {
@@ -303,20 +265,31 @@ private fun AmbientClockWeatherOverlay(
                 style = MaterialTheme.typography.titleMedium,
                 color = Color.White.copy(alpha = 0.9f),
             )
-            Text(
-                text = if (weather != null) {
-                    buildString {
-                        append("${weather.temperatureLabel} • ${weather.conditionLabel}")
-                        if (weather.locationName.isNotBlank()) {
-                            append(" • ${weather.locationName}")
+            val snapshot = weather.snapshot
+            val error = weather.errorMessage
+            when {
+                snapshot != null -> Text(
+                    text = buildString {
+                        append("${snapshot.temperatureLabel} • ${snapshot.conditionLabel}")
+                        if (snapshot.locationName.isNotBlank()) {
+                            append(" • ${snapshot.locationName}")
                         }
-                    }
-                } else {
-                    "Locating weather…"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color.White.copy(alpha = 0.85f),
-            )
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.85f),
+                )
+                error != null -> Text(
+                    text = if (weather.isLoading) "Weather: retrying… ($error)" else "Weather unavailable: $error",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFFFCC80),
+                    modifier = Modifier.widthIn(max = 360.dp),
+                )
+                else -> Text(
+                    text = "Locating weather…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.85f),
+                )
+            }
         }
     }
 }
