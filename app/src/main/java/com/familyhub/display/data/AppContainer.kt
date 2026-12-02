@@ -18,6 +18,7 @@ import com.familyhub.display.data.repository.ChoreRepository
 import com.familyhub.display.data.repository.MemberRepository
 import com.familyhub.display.data.repository.PhotoRepository
 import com.familyhub.display.data.repository.SyncRepository
+import com.familyhub.display.data.settings.AgendaStateRepository
 import com.familyhub.display.data.settings.SettingsRepository
 import kotlinx.coroutines.flow.first
 import java.time.LocalDate
@@ -29,6 +30,7 @@ class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
 
     val settingsRepository = SettingsRepository(context)
+    val agendaStateRepository = AgendaStateRepository(context)
     val googleAuthManager = GoogleAuthManager(context)
     val googleCalendarSyncService = GoogleCalendarSyncService(googleAuthManager)
     val googleDriveSyncService = GoogleDriveSyncService(appContext, googleAuthManager)

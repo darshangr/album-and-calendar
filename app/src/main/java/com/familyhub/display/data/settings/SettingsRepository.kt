@@ -36,6 +36,7 @@ data class AppSettings(
     val icsCalendarUrls: String = "",
     val twoWayGoogleSync: Boolean = true,
     val choreRewardGoalPoints: Int = 20,
+    val photoTodayAgendaOverlay: Boolean = true,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -61,6 +62,7 @@ class SettingsRepository(private val context: Context) {
         val icsCalendarUrls = stringPreferencesKey("ics_calendar_urls")
         val twoWayGoogleSync = booleanPreferencesKey("two_way_google_sync")
         val choreRewardGoalPoints = intPreferencesKey("chore_reward_goal_points")
+        val photoTodayAgendaOverlay = booleanPreferencesKey("photo_today_agenda_overlay")
     }
 
     private fun readFromPrefs(prefs: Preferences): AppSettings = AppSettings(
@@ -85,6 +87,7 @@ class SettingsRepository(private val context: Context) {
         icsCalendarUrls = prefs[Keys.icsCalendarUrls].orEmpty(),
         twoWayGoogleSync = prefs[Keys.twoWayGoogleSync] ?: true,
         choreRewardGoalPoints = prefs[Keys.choreRewardGoalPoints] ?: 20,
+        photoTodayAgendaOverlay = prefs[Keys.photoTodayAgendaOverlay] ?: true,
     )
 
     val settings: Flow<AppSettings> = context.dataStore.data.map(::readFromPrefs)
@@ -114,6 +117,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.icsCalendarUrls] = updated.icsCalendarUrls
             prefs[Keys.twoWayGoogleSync] = updated.twoWayGoogleSync
             prefs[Keys.choreRewardGoalPoints] = updated.choreRewardGoalPoints
+            prefs[Keys.photoTodayAgendaOverlay] = updated.photoTodayAgendaOverlay
         }
     }
 }

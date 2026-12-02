@@ -55,7 +55,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.familyhub.display.data.model.ContentSource
 import com.familyhub.display.data.model.PhotoItem
+import com.familyhub.display.data.model.FamilyMember
+import com.familyhub.display.ui.viewmodel.AgendaItem
 import com.familyhub.display.ui.viewmodel.PhotoViewModel
+import com.familyhub.display.ui.viewmodel.TodayAgendaUiState
 import com.familyhub.display.ui.viewmodel.WeatherUiState
 import java.time.Instant
 import java.time.ZoneId
@@ -70,6 +73,11 @@ fun PhotoSlideshowScreen(
     showClockWeatherOverlay: Boolean = true,
     kenBurnsEnabled: Boolean = true,
     weather: WeatherUiState = WeatherUiState(),
+    showTodayAgenda: Boolean = true,
+    todayAgenda: TodayAgendaUiState = TodayAgendaUiState(),
+    members: List<FamilyMember> = emptyList(),
+    onToggleAgendaItemDone: (AgendaItem) -> Unit = {},
+    onSetAgendaDismissed: (Boolean) -> Unit = {},
     onDoubleTapToCalendar: () -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -180,6 +188,27 @@ fun PhotoSlideshowScreen(
                         .align(Alignment.BottomStart)
                         .padding(24.dp),
                 )
+            }
+
+            if (showTodayAgenda && todayAgenda.totalCount > 0) {
+                val agendaModifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 68.dp, end = 24.dp)
+                if (todayAgenda.dismissed) {
+                    TodayAgendaChip(
+                        agenda = todayAgenda,
+                        onClick = { onSetAgendaDismissed(false) },
+                        modifier = agendaModifier,
+                    )
+                } else {
+                    TodayAgendaPanel(
+                        agenda = todayAgenda,
+                        members = members,
+                        onToggleDone = onToggleAgendaItemDone,
+                        onClose = { onSetAgendaDismissed(true) },
+                        modifier = agendaModifier,
+                    )
+                }
             }
 
             if (!currentPhoto?.caption.isNullOrBlank()) {

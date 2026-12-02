@@ -9,6 +9,7 @@ import com.familyhub.display.data.model.PhotoItem
 import com.familyhub.display.data.remote.WeatherResult
 import com.familyhub.display.data.remote.WeatherService
 import com.familyhub.display.data.remote.WeatherSnapshot
+import com.familyhub.display.data.settings.AgendaDayState
 import com.familyhub.display.data.settings.AppSettings
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -25,7 +26,10 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 enum class DisplayMode {
     CALENDAR,
@@ -44,7 +48,33 @@ data class MainUiState(
     val chores: List<com.familyhub.display.data.model.ChoreTask> = emptyList(),
     val activeReminderEvent: CalendarEvent? = null,
     val weather: WeatherUiState = WeatherUiState(),
+    val todayAgenda: TodayAgendaUiState = TodayAgendaUiState(),
 )
+
+enum class AgendaItemKind { EVENT, CHORE }
+
+data class AgendaItem(
+    val key: String,
+    val kind: AgendaItemKind,
+    val title: String,
+    val timeLabel: String,
+    val memberId: Long?,
+    val isDone: Boolean,
+    val isPast: Boolean = false,
+    val isOngoing: Boolean = false,
+    val choreId: Long? = null,
+    val points: Int = 0,
+)
+
+data class TodayAgendaUiState(
+    val date: LocalDate = LocalDate.now(),
+    val events: List<AgendaItem> = emptyList(),
+    val todos: List<AgendaItem> = emptyList(),
+    val dismissed: Boolean = false,
+) {
+    val totalCount: Int get() = events.size + todos.size
+    val remainingCount: Int get() = events.count { !it.isDone } + todos.count { !it.isDone }
+}
 
 data class WeatherUiState(
     val snapshot: WeatherSnapshot? = null,
@@ -56,6 +86,7 @@ private const val WEATHER_REFRESH_MS = 30 * 60 * 1000L
 private const val WEATHER_RETRY_MIN_MS = 10_000L
 private const val WEATHER_RETRY_MAX_MS = 5 * 60 * 1000L
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(
     private val container: AppContainer,
 ) : ViewModel() {
@@ -75,7 +106,34 @@ class MainViewModel(
     private val weatherRefreshRequests = MutableStateFlow(0)
     private var lastWeatherCity: String? = null
 
+    private val clockMillis = MutableStateFlow(System.currentTimeMillis())
+    private val currentDate = clockMillis
+        .map { Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate() }
+        .distinctUntilChanged()
+
     init {
+        viewModelScope.launch {
+            while (true) {
+                delay(30_000L)
+                clockMillis.value = System.currentTimeMillis()
+            }
+        }
+
+        viewModelScope.launch {
+            currentDate
+                .flatMapLatest { today ->
+                    combine(
+                        container.calendarRepository.observeEventsForRange(today, today.plusDays(1)),
+                        container.choreRepository.observeChores(),
+                        container.agendaStateRepository.observe(today),
+                        clockMillis,
+                    ) { events, chores, state, now ->
+                        buildTodayAgenda(today, events, chores, state, now)
+                    }
+                }
+                .collect { agenda -> _uiState.update { it.copy(todayAgenda = agenda) } }
+        }
+
         viewModelScope.launch {
             container.seedSampleDataIfEmpty()
         }
@@ -105,9 +163,10 @@ class MainViewModel(
         }
 
         viewModelScope.launch {
-            val today = LocalDate.now()
-            container.calendarRepository
-                .observeEventsForRange(today.minusDays(1), today.plusDays(3))
+            currentDate
+                .flatMapLatest { today ->
+                    container.calendarRepository.observeEventsForRange(today.minusDays(1), today.plusDays(3))
+                }
                 .collect { events ->
                     reminderPoolEvents = events
                 }
@@ -167,6 +226,102 @@ class MainViewModel(
 
     fun refreshWeather() {
         weatherRefreshRequests.update { it + 1 }
+    }
+
+    private fun buildTodayAgenda(
+        today: LocalDate,
+        events: List<CalendarEvent>,
+        chores: List<com.familyhub.display.data.model.ChoreTask>,
+        state: AgendaDayState,
+        nowMillis: Long,
+    ): TodayAgendaUiState {
+        val zone = ZoneId.systemDefault()
+        val timeFormat = DateTimeFormatter.ofPattern("h:mm a")
+        fun format(millis: Long) = Instant.ofEpochMilli(millis).atZone(zone).format(timeFormat)
+
+        val eventItems = events
+            .sortedWith(compareBy<CalendarEvent>({ !it.allDay }, { it.startEpochMillis }))
+            .map { event ->
+                val key = "event:${event.id}-${event.startEpochMillis}"
+                val endMillis = event.endEpochMillis ?: (event.startEpochMillis + 60 * 60_000L)
+                AgendaItem(
+                    key = key,
+                    kind = AgendaItemKind.EVENT,
+                    title = event.title,
+                    timeLabel = when {
+                        event.allDay -> "All day"
+                        event.endEpochMillis != null ->
+                            "${format(event.startEpochMillis)} – ${format(event.endEpochMillis)}"
+                        else -> format(event.startEpochMillis)
+                    },
+                    memberId = event.memberId,
+                    isDone = key in state.doneEventKeys,
+                    isPast = !event.allDay && endMillis <= nowMillis,
+                    isOngoing = !event.allDay && nowMillis in event.startEpochMillis until endMillis,
+                )
+            }
+
+        val todoItems = chores
+            .filter { chore ->
+                // Weekly chores already finished earlier this week are not today's to-dos.
+                chore.frequency == com.familyhub.display.data.model.ChoreFrequency.DAILY ||
+                    today in chore.completedDates ||
+                    !com.familyhub.display.data.repository.ChoreRepository.isCompletedInCurrentPeriod(chore, today)
+            }
+            .map { chore ->
+                AgendaItem(
+                    key = "chore:${chore.id}",
+                    kind = AgendaItemKind.CHORE,
+                    title = chore.title,
+                    timeLabel = if (chore.frequency == com.familyhub.display.data.model.ChoreFrequency.DAILY) {
+                        "Daily to-do"
+                    } else {
+                        "This week"
+                    },
+                    memberId = chore.memberId,
+                    isDone = com.familyhub.display.data.repository.ChoreRepository
+                        .isCompletedInCurrentPeriod(chore, today),
+                    choreId = chore.id,
+                    points = chore.points,
+                )
+            }
+            .sortedBy { it.isDone }
+
+        return TodayAgendaUiState(
+            date = today,
+            events = eventItems,
+            todos = todoItems,
+            dismissed = state.dismissed,
+        )
+    }
+
+    fun toggleAgendaItemDone(item: AgendaItem) {
+        when (item.kind) {
+            AgendaItemKind.CHORE -> {
+                val chore = _uiState.value.chores.firstOrNull { it.id == item.choreId } ?: return
+                toggleChore(chore)
+            }
+            AgendaItemKind.EVENT -> {
+                val today = _uiState.value.todayAgenda.date
+                viewModelScope.launch {
+                    container.agendaStateRepository.update(today) { state ->
+                        val keys = if (item.key in state.doneEventKeys) {
+                            state.doneEventKeys - item.key
+                        } else {
+                            state.doneEventKeys + item.key
+                        }
+                        state.copy(doneEventKeys = keys)
+                    }
+                }
+            }
+        }
+    }
+
+    fun setTodayAgendaDismissed(dismissed: Boolean) {
+        val today = _uiState.value.todayAgenda.date
+        viewModelScope.launch {
+            container.agendaStateRepository.update(today) { it.copy(dismissed = dismissed) }
+        }
     }
 
     fun toggleChore(chore: com.familyhub.display.data.model.ChoreTask) {

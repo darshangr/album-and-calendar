@@ -387,6 +387,18 @@ fun SettingsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Text("Show today's events & to-dos on photo slideshow")
+                Switch(
+                    checked = draft.photoTodayAgendaOverlay,
+                    onCheckedChange = { draft = draft.copy(photoTodayAgendaOverlay = it) },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text("Gentle photo zoom motion (Ken Burns effect)")
                 Switch(
                     checked = draft.photoKenBurnsEnabled,

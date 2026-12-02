@@ -280,6 +280,11 @@ fun FamilyHubRoot(container: AppContainer) {
                             showClockWeatherOverlay = mainState.settings.photoClockWeatherOverlay,
                             kenBurnsEnabled = mainState.settings.photoKenBurnsEnabled,
                             weather = mainState.weather,
+                            showTodayAgenda = mainState.settings.photoTodayAgendaOverlay,
+                            todayAgenda = mainState.todayAgenda,
+                            members = mainState.members,
+                            onToggleAgendaItemDone = mainViewModel::toggleAgendaItemDone,
+                            onSetAgendaDismissed = mainViewModel::setTodayAgendaDismissed,
                             onDoubleTapToCalendar = mainViewModel::switchToCalendarFromDoubleTap,
                         )
                     }
