@@ -31,6 +31,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Slideshow
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -107,11 +109,42 @@ private fun colorForEvent(event: CalendarEvent, members: List<FamilyMember>): Co
     return Color(argb ?: GeneralEventColor)
 }
 
+private const val DEFAULT_EVENT_DURATION_MS = 60 * 60 * 1000L
+
+private fun effectiveEndMillis(event: CalendarEvent): Long {
+    val end = event.endEpochMillis
+    return if (end != null && end > event.startEpochMillis) end else event.startEpochMillis + DEFAULT_EVENT_DURATION_MS
+}
+
+internal fun eventsOverlap(a: CalendarEvent, b: CalendarEvent): Boolean {
+    if (a.allDay || b.allDay) return false
+    if (a.id != 0L && a.id == b.id && a.startEpochMillis == b.startEpochMillis) return false
+    val aEnd = effectiveEndMillis(a)
+    val bEnd = effectiveEndMillis(b)
+    return a.startEpochMillis < bEnd && b.startEpochMillis < aEnd
+}
+
+internal fun findConflictingKeys(dayEvents: List<CalendarEvent>): Set<String> {
+    val timed = dayEvents.filter { !it.allDay }
+    if (timed.size < 2) return emptySet()
+    val conflicts = mutableSetOf<String>()
+    for (i in timed.indices) {
+        for (j in i + 1 until timed.size) {
+            if (eventsOverlap(timed[i], timed[j])) {
+                conflicts += eventKey(timed[i])
+                conflicts += eventKey(timed[j])
+            }
+        }
+    }
+    return conflicts
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CalendarScreen(
     viewModel: CalendarViewModel,
     onOpenSettings: () -> Unit,
+    onOpenChores: () -> Unit = {},
     onSync: () -> Unit,
     onStartSlideshow: () -> Unit,
     onUserInteraction: () -> Unit,
@@ -152,6 +185,14 @@ fun CalendarScreen(
             TopAppBar(
                 title = { Text("Family Calendar") },
                 actions = {
+                    FilledTonalButton(
+                        onClick = { onUserInteraction(); onOpenChores() },
+                        modifier = Modifier.padding(end = 4.dp),
+                    ) {
+                        Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Chores & Rewards")
+                    }
                     IconButton(onClick = { onUserInteraction(); onStartSlideshow() }) {
                         Icon(Icons.Default.Slideshow, contentDescription = "Start photo slideshow")
                     }
@@ -252,9 +293,12 @@ fun CalendarScreen(
     }
 
     if (uiState.showAddDialog) {
+        val targetDate = uiState.editingEvent?.let(::eventDate) ?: uiState.selectedDay
+        val existingDayEvents = uiState.rangeEvents.filter { eventDate(it) == targetDate }
         EventEditorDialog(
             initialEvent = uiState.editingEvent,
             selectedDay = uiState.selectedDay,
+            existingDayEvents = existingDayEvents,
             members = uiState.members,
             onAddMember = viewModel::addMember,
             onDismiss = viewModel::dismissDialog,
@@ -501,11 +545,14 @@ private fun DayColumn(
                 .padding(4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            val conflictingKeys = remember(events) { findConflictingKeys(events) }
             events.forEach { event ->
                 val isDragging = draggingKey == eventKey(event)
+                val hasConflict = eventKey(event) in conflictingKeys
                 EventChip(
                     event = event,
                     color = colorForEvent(event, members),
+                    hasConflict = hasConflict,
                     isDragging = isDragging,
                     dragTranslation = if (isDragging) dragTranslation else Offset.Zero,
                     onClick = { onEventClick(event) },
@@ -523,6 +570,7 @@ private fun DayColumn(
 private fun EventChip(
     event: CalendarEvent,
     color: Color,
+    hasConflict: Boolean = false,
     isDragging: Boolean,
     dragTranslation: Offset,
     onClick: () -> Unit,
@@ -579,6 +627,24 @@ private fun EventChip(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+        if (hasConflict) {
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.Warning,
+                    contentDescription = "Schedule conflict",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(12.dp),
+                )
+                Spacer(Modifier.width(3.dp))
+                Text(
+                    text = "Conflict",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
     }
 }
 
@@ -599,6 +665,8 @@ private fun MemberGroupedDay(
         }
         return
     }
+
+    val conflictingKeys = remember(dayEvents) { findConflictingKeys(dayEvents) }
 
     // Group: each member (with events that day) in order, then General/Family last.
     val byMember: Map<Long?, List<CalendarEvent>> = dayEvents.groupBy { it.memberId }
@@ -637,6 +705,7 @@ private fun MemberGroupedDay(
                     event = event,
                     color = Color(member?.colorArgb ?: GeneralEventColor),
                     compact = false,
+                    hasConflict = eventKey(event) in conflictingKeys,
                     onClick = { onEventClick(event) },
                 )
             }
@@ -649,6 +718,7 @@ private fun EventRowCard(
     event: CalendarEvent,
     color: Color,
     compact: Boolean,
+    hasConflict: Boolean = false,
     onClick: () -> Unit,
 ) {
     Card(
@@ -674,9 +744,12 @@ private fun EventRowCard(
                             append(" • ")
                             append(event.recurrence.name.lowercase())
                         }
+                        if (hasConflict) {
+                            append(" • ⚠ Conflict")
+                        }
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (hasConflict) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (!compact && event.notes.isNotBlank()) {
                     Text(
@@ -783,6 +856,7 @@ private fun MonthDayCell(
 private fun EventEditorDialog(
     initialEvent: CalendarEvent?,
     selectedDay: LocalDate,
+    existingDayEvents: List<CalendarEvent> = emptyList(),
     members: List<FamilyMember>,
     onAddMember: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -872,6 +946,47 @@ private fun EventEditorDialog(
                         }
                         OutlinedButton(onClick = { showTimePicker(endTime) { endTime = it } }) {
                             Text("End: ${endTime.format(timeFormatter)}")
+                        }
+                    }
+
+                    val candidateStart = baseDate.atTime(startTime).atZone(zone).toInstant().toEpochMilli()
+                    val candidateEnd = if (endTime.isAfter(startTime)) {
+                        baseDate.atTime(endTime).atZone(zone).toInstant().toEpochMilli()
+                    } else {
+                        candidateStart + DEFAULT_EVENT_DURATION_MS
+                    }
+                    val conflictingEvents = existingDayEvents.filter { other ->
+                        !other.allDay &&
+                            !(initialEvent != null && other.id == initialEvent.id && other.startEpochMillis == initialEvent.startEpochMillis) &&
+                            candidateStart < effectiveEndMillis(other) &&
+                            other.startEpochMillis < candidateEnd
+                    }
+                    if (conflictingEvents.isNotEmpty()) {
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Overlaps with: " + conflictingEvents.joinToString(", ") {
+                                        "${it.title} (${formatEventTime(it.startEpochMillis, false)})"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                            }
                         }
                     }
                 }

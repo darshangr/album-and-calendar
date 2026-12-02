@@ -1,5 +1,6 @@
 package com.familyhub.display.ui
 
+import android.Manifest
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,22 +25,28 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.familyhub.display.data.AppContainer
+import com.familyhub.display.data.remote.WeatherService
 import com.familyhub.display.ui.calendar.CalendarScreen
+import com.familyhub.display.ui.chores.ChoresScreen
 import com.familyhub.display.ui.photos.PhotoSlideshowScreen
+import com.familyhub.display.ui.reminder.EventReminderOverlay
+import com.familyhub.display.ui.reminder.buildSpokenReminderText
+import com.familyhub.display.ui.reminder.rememberVoiceAnnouncer
 import com.familyhub.display.ui.settings.SettingsScreen
 import com.familyhub.display.ui.sleep.SleepScreen
 import com.familyhub.display.ui.sleep.isWithinSleepWindow
+import com.familyhub.display.ui.viewmodel.CalendarViewModel
 import com.familyhub.display.ui.viewmodel.DisplayMode
 import com.familyhub.display.ui.viewmodel.MainViewModel
-import com.familyhub.display.ui.viewmodel.CalendarViewModel
 import com.familyhub.display.ui.viewmodel.PhotoViewModel
 import com.familyhub.display.ui.viewmodel.ViewModelFactory
-import kotlinx.coroutines.delay
 import java.time.LocalTime
+import kotlinx.coroutines.delay
 
 private enum class OverlayScreen {
     NONE,
     SETTINGS,
+    CHORES,
 }
 
 private const val SLEEP_OVERRIDE_MS = 5 * 60 * 1000L
@@ -56,10 +63,15 @@ fun FamilyHubRoot(container: AppContainer) {
     var calendarModalOpen by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val view = LocalView.current
+    val voiceAnnouncer = rememberVoiceAnnouncer(context)
 
-    // Suppress the idle->photos timer while Settings or any calendar dialog is open.
-    LaunchedEffect(overlay, calendarModalOpen) {
-        mainViewModel.setModalOpen(overlay == OverlayScreen.SETTINGS || calendarModalOpen)
+    // Suppress the idle->photos timer while Settings, Chores, a reminder, or any calendar dialog is open.
+    LaunchedEffect(overlay, calendarModalOpen, mainState.activeReminderEvent) {
+        mainViewModel.setModalOpen(
+            overlay != OverlayScreen.NONE ||
+                calendarModalOpen ||
+                mainState.activeReminderEvent != null,
+        )
     }
 
     // Night sleep state: recompute the current time on a ticker; a tap during
@@ -78,6 +90,20 @@ fun FamilyHubRoot(container: AppContainer) {
     val isSleeping = settings.nightSleepEnabled &&
         nowMillis >= sleepOverrideUntil &&
         isWithinSleepWindow(LocalTime.now(), settings.sleepStartHour, settings.wakeHour)
+
+    // Periodic check for upcoming event reminders & voice broadcast
+    LaunchedEffect(isSleeping, settings.voiceRemindersEnabled) {
+        while (true) {
+            val triggered = mainViewModel.checkUpcomingReminders(
+                nowMillis = System.currentTimeMillis(),
+                isSleeping = isSleeping,
+            )
+            if (triggered != null && mainState.settings.voiceRemindersEnabled) {
+                voiceAnnouncer.speak(buildSpokenReminderText(triggered, mainState.members))
+            }
+            delay(15_000L)
+        }
+    }
 
     // Immersive fullscreen: hide status + navigation bars when enabled.
     LaunchedEffect(settings.immersiveFullscreen) {
@@ -121,6 +147,28 @@ fun FamilyHubRoot(container: AppContainer) {
         mainViewModel.onConsentResult()
     }
 
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        mainViewModel.refreshWeather()
+    }
+
+    LaunchedEffect(settings.photoClockWeatherOverlay, settings.weatherCity) {
+        if (settings.photoClockWeatherOverlay &&
+            settings.weatherCity.isBlank() &&
+            !WeatherService.hasLocationPermission(context)
+        ) {
+            runCatching {
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                    ),
+                )
+            }
+        }
+    }
+
     LaunchedEffect(mainState.pendingConsentIntent) {
         mainState.pendingConsentIntent?.let { intent ->
             mainViewModel.clearPendingConsent()
@@ -155,65 +203,105 @@ fun FamilyHubRoot(container: AppContainer) {
         return
     }
 
-    when (overlay) {
-        OverlayScreen.SETTINGS -> {
-            SettingsScreen(
-                settings = mainState.settings,
-                googleAccount = mainState.googleAccount,
-                members = mainState.members,
-                onBack = { overlay = OverlayScreen.NONE },
-                onSave = { updated ->
-                    mainViewModel.updateSettings { updated }
-                    overlay = OverlayScreen.NONE
-                },
-                onSync = mainViewModel::syncNow,
-                onSwitchToPhotosNow = {
-                    overlay = OverlayScreen.NONE
-                    mainViewModel.switchToPhotos()
-                },
-                onSignInWithGoogle = {
-                    googleSignInLauncher.launch(mainViewModel.signInWithGoogle())
-                },
-                onSignOutGoogle = mainViewModel::signOutGoogle,
-                onLockToApp = {
-                    runCatching { (context as? android.app.Activity)?.startLockTask() }
-                },
-                onAddMember = mainViewModel::addMember,
-                onDeleteMember = mainViewModel::deleteMember,
-                onRecolorMember = mainViewModel::updateMemberColor,
-            )
-        }
-        OverlayScreen.NONE -> {
-            when (mainState.mode) {
-                DisplayMode.CALENDAR -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(Unit) {
-                                detectTapGestures(onTap = { mainViewModel.onUserInteraction() })
-                            },
-                    ) {
-                        CalendarScreen(
-                            viewModel = calendarViewModel,
-                            onOpenSettings = { overlay = OverlayScreen.SETTINGS },
-                            onSync = mainViewModel::syncNow,
-                            onStartSlideshow = mainViewModel::switchToPhotos,
-                            onUserInteraction = mainViewModel::onUserInteraction,
-                            onModalChanged = { calendarModalOpen = it },
-                            syncMessage = mainState.syncMessage,
-                            onDismissSyncMessage = mainViewModel::clearSyncMessage,
-                            isSyncing = mainState.isSyncing,
+    Box(modifier = Modifier.fillMaxSize()) {
+        when (overlay) {
+            OverlayScreen.SETTINGS -> {
+                SettingsScreen(
+                    settings = mainState.settings,
+                    googleAccount = mainState.googleAccount,
+                    members = mainState.members,
+                    onBack = { overlay = OverlayScreen.NONE },
+                    onSave = { updated ->
+                        mainViewModel.updateSettings { updated }
+                        overlay = OverlayScreen.NONE
+                    },
+                    onSync = mainViewModel::syncNow,
+                    onSwitchToPhotosNow = { updated ->
+                        mainViewModel.updateSettings { updated }
+                        overlay = OverlayScreen.NONE
+                        mainViewModel.switchToPhotos()
+                    },
+                    onSignInWithGoogle = {
+                        googleSignInLauncher.launch(mainViewModel.signInWithGoogle())
+                    },
+                    onSignOutGoogle = mainViewModel::signOutGoogle,
+                    onLockToApp = {
+                        runCatching { (context as? android.app.Activity)?.startLockTask() }
+                    },
+                    onAddMember = mainViewModel::addMember,
+                    onDeleteMember = mainViewModel::deleteMember,
+                    onRecolorMember = mainViewModel::updateMemberColor,
+                    onTestReminder = {
+                        val sample = mainViewModel.triggerTestReminder()
+                        voiceAnnouncer.speak(buildSpokenReminderText(sample, mainState.members))
+                    },
+                )
+            }
+            OverlayScreen.CHORES -> {
+                ChoresScreen(
+                    chores = mainState.chores,
+                    members = mainState.members,
+                    rewardGoalPoints = mainState.settings.choreRewardGoalPoints,
+                    onBack = { overlay = OverlayScreen.NONE },
+                    onToggleChore = mainViewModel::toggleChore,
+                    onSaveChore = mainViewModel::saveChore,
+                    onDeleteChore = mainViewModel::deleteChore,
+                    onAddMember = mainViewModel::addMember,
+                )
+            }
+            OverlayScreen.NONE -> {
+                when (mainState.mode) {
+                    DisplayMode.CALENDAR -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(Unit) {
+                                    detectTapGestures(onTap = { mainViewModel.onUserInteraction() })
+                                },
+                        ) {
+                            CalendarScreen(
+                                viewModel = calendarViewModel,
+                                onOpenSettings = { overlay = OverlayScreen.SETTINGS },
+                                onOpenChores = { overlay = OverlayScreen.CHORES },
+                                onSync = mainViewModel::syncNow,
+                                onStartSlideshow = mainViewModel::switchToPhotos,
+                                onUserInteraction = mainViewModel::onUserInteraction,
+                                onModalChanged = { calendarModalOpen = it },
+                                syncMessage = mainState.syncMessage,
+                                onDismissSyncMessage = mainViewModel::clearSyncMessage,
+                                isSyncing = mainState.isSyncing,
+                            )
+                        }
+                    }
+                    DisplayMode.PHOTOS -> {
+                        PhotoSlideshowScreen(
+                            viewModel = photoViewModel,
+                            defaultDurationSeconds = mainState.settings.defaultPhotoDurationSeconds,
+                            showClockWeatherOverlay = mainState.settings.photoClockWeatherOverlay,
+                            kenBurnsEnabled = mainState.settings.photoKenBurnsEnabled,
+                            weather = mainState.weather,
+                            showTodayAgenda = mainState.settings.photoTodayAgendaOverlay,
+                            todayAgenda = mainState.todayAgenda,
+                            members = mainState.members,
+                            onToggleAgendaItemDone = mainViewModel::toggleAgendaItemDone,
+                            onSetAgendaDismissed = mainViewModel::setTodayAgendaDismissed,
+                            onDoubleTapToCalendar = mainViewModel::switchToCalendarFromDoubleTap,
                         )
                     }
                 }
-                DisplayMode.PHOTOS -> {
-                    PhotoSlideshowScreen(
-                        viewModel = photoViewModel,
-                        defaultDurationSeconds = mainState.settings.defaultPhotoDurationSeconds,
-                        onDoubleTapToCalendar = mainViewModel::switchToCalendarFromDoubleTap,
-                    )
-                }
             }
+        }
+
+        mainState.activeReminderEvent?.let { reminderEvent ->
+            EventReminderOverlay(
+                event = reminderEvent,
+                members = mainState.members,
+                onDismiss = mainViewModel::dismissReminder,
+                onSnooze = { mainViewModel.snoozeReminder(5) },
+                onRepeatVoice = {
+                    voiceAnnouncer.speak(buildSpokenReminderText(reminderEvent, mainState.members))
+                },
+            )
         }
     }
 }

@@ -1,19 +1,24 @@
 package com.familyhub.display.data
 
 import android.content.Context
+import com.familyhub.display.data.google.GoogleAuthManager
+import com.familyhub.display.data.google.GoogleCalendarSyncService
+import com.familyhub.display.data.google.GoogleDriveSyncService
 import com.familyhub.display.data.local.FamilyHubDatabase
 import com.familyhub.display.data.model.CalendarEvent
+import com.familyhub.display.data.model.ChoreFrequency
+import com.familyhub.display.data.model.ChoreTask
 import com.familyhub.display.data.model.ContentSource
 import com.familyhub.display.data.model.EventRecurrence
 import com.familyhub.display.data.model.EventType
 import com.familyhub.display.data.model.PhotoItem
-import com.familyhub.display.data.google.GoogleAuthManager
-import com.familyhub.display.data.google.GoogleCalendarSyncService
-import com.familyhub.display.data.google.GoogleDriveSyncService
+import com.familyhub.display.data.remote.IcsCalendarSyncService
 import com.familyhub.display.data.repository.CalendarRepository
+import com.familyhub.display.data.repository.ChoreRepository
 import com.familyhub.display.data.repository.MemberRepository
 import com.familyhub.display.data.repository.PhotoRepository
 import com.familyhub.display.data.repository.SyncRepository
+import com.familyhub.display.data.settings.AgendaStateRepository
 import com.familyhub.display.data.settings.SettingsRepository
 import kotlinx.coroutines.flow.first
 import java.time.LocalDate
@@ -22,14 +27,21 @@ import java.time.ZoneId
 class AppContainer(context: Context) {
     private val database = FamilyHubDatabase.getInstance(context)
 
-    private val appContext = context.applicationContext
+    val appContext: Context = context.applicationContext
 
     val settingsRepository = SettingsRepository(context)
+    val agendaStateRepository = AgendaStateRepository(context)
     val googleAuthManager = GoogleAuthManager(context)
     val googleCalendarSyncService = GoogleCalendarSyncService(googleAuthManager)
     val googleDriveSyncService = GoogleDriveSyncService(appContext, googleAuthManager)
-    val calendarRepository = CalendarRepository(database.calendarEventDao())
+    val icsCalendarSyncService = IcsCalendarSyncService()
+    val calendarRepository = CalendarRepository(
+        dao = database.calendarEventDao(),
+        googleCalendarSyncService = googleCalendarSyncService,
+        settingsRepository = settingsRepository,
+    )
     val memberRepository = MemberRepository(database.familyMemberDao())
+    val choreRepository = ChoreRepository(database.choreDao())
     val photoRepository = PhotoRepository(database.photoItemDao())
     val syncRepository = SyncRepository(
         calendarRepository = calendarRepository,
@@ -38,9 +50,37 @@ class AppContainer(context: Context) {
         googleAuthManager = googleAuthManager,
         googleCalendarSyncService = googleCalendarSyncService,
         googleDriveSyncService = googleDriveSyncService,
+        icsCalendarSyncService = icsCalendarSyncService,
     )
 
     suspend fun seedSampleDataIfEmpty() {
+        val existingChores = choreRepository.observeChores().first()
+        if (existingChores.isEmpty()) {
+            val sampleChores = listOf(
+                ChoreTask(
+                    title = "Make bed & tidy room",
+                    points = 1,
+                    frequency = ChoreFrequency.DAILY,
+                ),
+                ChoreTask(
+                    title = "Pack school backpack",
+                    points = 1,
+                    frequency = ChoreFrequency.DAILY,
+                ),
+                ChoreTask(
+                    title = "Practice piano (20 min)",
+                    points = 2,
+                    frequency = ChoreFrequency.DAILY,
+                ),
+                ChoreTask(
+                    title = "Take out recycling",
+                    points = 3,
+                    frequency = ChoreFrequency.WEEKLY,
+                ),
+            )
+            sampleChores.forEach { choreRepository.upsert(it) }
+        }
+
         val existingEvents = calendarRepository.observeAllEvents().first()
         if (existingEvents.isNotEmpty()) {
             return

@@ -6,20 +6,30 @@ import androidx.lifecycle.viewModelScope
 import com.familyhub.display.data.AppContainer
 import com.familyhub.display.data.model.CalendarEvent
 import com.familyhub.display.data.model.PhotoItem
+import com.familyhub.display.data.remote.WeatherResult
+import com.familyhub.display.data.remote.WeatherService
+import com.familyhub.display.data.remote.WeatherSnapshot
+import com.familyhub.display.data.settings.AgendaDayState
 import com.familyhub.display.data.settings.AppSettings
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 enum class DisplayMode {
     CALENDAR,
@@ -35,8 +45,48 @@ data class MainUiState(
         com.familyhub.display.data.google.GoogleAccountState(),
     val pendingConsentIntent: android.content.Intent? = null,
     val members: List<com.familyhub.display.data.model.FamilyMember> = emptyList(),
+    val chores: List<com.familyhub.display.data.model.ChoreTask> = emptyList(),
+    val activeReminderEvent: CalendarEvent? = null,
+    val weather: WeatherUiState = WeatherUiState(),
+    val todayAgenda: TodayAgendaUiState = TodayAgendaUiState(),
 )
 
+enum class AgendaItemKind { EVENT, CHORE }
+
+data class AgendaItem(
+    val key: String,
+    val kind: AgendaItemKind,
+    val title: String,
+    val timeLabel: String,
+    val memberId: Long?,
+    val isDone: Boolean,
+    val isPast: Boolean = false,
+    val isOngoing: Boolean = false,
+    val choreId: Long? = null,
+    val points: Int = 0,
+)
+
+data class TodayAgendaUiState(
+    val date: LocalDate = LocalDate.now(),
+    val events: List<AgendaItem> = emptyList(),
+    val todos: List<AgendaItem> = emptyList(),
+    val dismissed: Boolean = false,
+) {
+    val totalCount: Int get() = events.size + todos.size
+    val remainingCount: Int get() = events.count { !it.isDone } + todos.count { !it.isDone }
+}
+
+data class WeatherUiState(
+    val snapshot: WeatherSnapshot? = null,
+    val errorMessage: String? = null,
+    val isLoading: Boolean = false,
+)
+
+private const val WEATHER_REFRESH_MS = 30 * 60 * 1000L
+private const val WEATHER_RETRY_MIN_MS = 10_000L
+private const val WEATHER_RETRY_MAX_MS = 5 * 60 * 1000L
+
+@OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(
     private val container: AppContainer,
 ) : ViewModel() {
@@ -49,7 +99,41 @@ class MainViewModel(
     // timer must not switch to the photo slideshow and discard the user's work.
     private var modalOpen = false
 
+    private var reminderPoolEvents: List<CalendarEvent> = emptyList()
+    private val announcedReminderKeys = mutableSetOf<String>()
+    private val snoozedReminderUntil = mutableMapOf<String, Long>()
+
+    private val weatherRefreshRequests = MutableStateFlow(0)
+    private var lastWeatherCity: String? = null
+
+    private val clockMillis = MutableStateFlow(System.currentTimeMillis())
+    private val currentDate = clockMillis
+        .map { Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate() }
+        .distinctUntilChanged()
+
     init {
+        viewModelScope.launch {
+            while (true) {
+                delay(30_000L)
+                clockMillis.value = System.currentTimeMillis()
+            }
+        }
+
+        viewModelScope.launch {
+            currentDate
+                .flatMapLatest { today ->
+                    combine(
+                        container.calendarRepository.observeEventsForRange(today, today.plusDays(1)),
+                        container.choreRepository.observeChores(),
+                        container.agendaStateRepository.observe(today),
+                        clockMillis,
+                    ) { events, chores, state, now ->
+                        buildTodayAgenda(today, events, chores, state, now)
+                    }
+                }
+                .collect { agenda -> _uiState.update { it.copy(todayAgenda = agenda) } }
+        }
+
         viewModelScope.launch {
             container.seedSampleDataIfEmpty()
         }
@@ -73,10 +157,250 @@ class MainViewModel(
         }
 
         viewModelScope.launch {
+            container.choreRepository.observeChores().collect { chores ->
+                _uiState.update { it.copy(chores = chores) }
+            }
+        }
+
+        viewModelScope.launch {
+            currentDate
+                .flatMapLatest { today ->
+                    container.calendarRepository.observeEventsForRange(today.minusDays(1), today.plusDays(3))
+                }
+                .collect { events ->
+                    reminderPoolEvents = events
+                }
+        }
+
+        viewModelScope.launch {
             if (container.googleAuthManager.getSignedInAccount() != null) {
                 syncNow()
             }
         }
+
+        viewModelScope.launch {
+            combine(
+                container.settingsRepository.settings
+                    .map { it.photoClockWeatherOverlay to it.weatherCity.trim() }
+                    .distinctUntilChanged(),
+                weatherRefreshRequests,
+            ) { config, _ -> config }
+                .collectLatest { (enabled, city) ->
+                    if (!enabled) return@collectLatest
+                    if (city != lastWeatherCity) {
+                        lastWeatherCity = city
+                        _uiState.update { it.copy(weather = WeatherUiState()) }
+                    }
+                    runWeatherLoop(city)
+                }
+        }
+    }
+
+    private suspend fun runWeatherLoop(city: String) {
+        var retryDelay = WEATHER_RETRY_MIN_MS
+        while (true) {
+            _uiState.update { it.copy(weather = it.weather.copy(isLoading = true)) }
+            when (val result = WeatherService.fetchWeather(container.appContext, city)) {
+                is WeatherResult.Success -> {
+                    _uiState.update {
+                        it.copy(weather = WeatherUiState(snapshot = result.snapshot))
+                    }
+                    retryDelay = WEATHER_RETRY_MIN_MS
+                    delay(WEATHER_REFRESH_MS)
+                }
+                is WeatherResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            weather = it.weather.copy(
+                                errorMessage = result.reason,
+                                isLoading = false,
+                            ),
+                        )
+                    }
+                    delay(retryDelay)
+                    retryDelay = (retryDelay * 2).coerceAtMost(WEATHER_RETRY_MAX_MS)
+                }
+            }
+        }
+    }
+
+    fun refreshWeather() {
+        weatherRefreshRequests.update { it + 1 }
+    }
+
+    private fun buildTodayAgenda(
+        today: LocalDate,
+        events: List<CalendarEvent>,
+        chores: List<com.familyhub.display.data.model.ChoreTask>,
+        state: AgendaDayState,
+        nowMillis: Long,
+    ): TodayAgendaUiState {
+        val zone = ZoneId.systemDefault()
+        val timeFormat = DateTimeFormatter.ofPattern("h:mm a")
+        fun format(millis: Long) = Instant.ofEpochMilli(millis).atZone(zone).format(timeFormat)
+
+        val eventItems = events
+            .sortedWith(compareBy<CalendarEvent>({ !it.allDay }, { it.startEpochMillis }))
+            .map { event ->
+                val key = "event:${event.id}-${event.startEpochMillis}"
+                val endMillis = event.endEpochMillis ?: (event.startEpochMillis + 60 * 60_000L)
+                AgendaItem(
+                    key = key,
+                    kind = AgendaItemKind.EVENT,
+                    title = event.title,
+                    timeLabel = when {
+                        event.allDay -> "All day"
+                        event.endEpochMillis != null ->
+                            "${format(event.startEpochMillis)} – ${format(event.endEpochMillis)}"
+                        else -> format(event.startEpochMillis)
+                    },
+                    memberId = event.memberId,
+                    isDone = key in state.doneEventKeys,
+                    isPast = !event.allDay && endMillis <= nowMillis,
+                    isOngoing = !event.allDay && nowMillis in event.startEpochMillis until endMillis,
+                )
+            }
+
+        val todoItems = chores
+            .filter { chore ->
+                // Weekly chores already finished earlier this week are not today's to-dos.
+                chore.frequency == com.familyhub.display.data.model.ChoreFrequency.DAILY ||
+                    today in chore.completedDates ||
+                    !com.familyhub.display.data.repository.ChoreRepository.isCompletedInCurrentPeriod(chore, today)
+            }
+            .map { chore ->
+                AgendaItem(
+                    key = "chore:${chore.id}",
+                    kind = AgendaItemKind.CHORE,
+                    title = chore.title,
+                    timeLabel = if (chore.frequency == com.familyhub.display.data.model.ChoreFrequency.DAILY) {
+                        "Daily to-do"
+                    } else {
+                        "This week"
+                    },
+                    memberId = chore.memberId,
+                    isDone = com.familyhub.display.data.repository.ChoreRepository
+                        .isCompletedInCurrentPeriod(chore, today),
+                    choreId = chore.id,
+                    points = chore.points,
+                )
+            }
+            .sortedBy { it.isDone }
+
+        return TodayAgendaUiState(
+            date = today,
+            events = eventItems,
+            todos = todoItems,
+            dismissed = state.dismissed,
+        )
+    }
+
+    fun toggleAgendaItemDone(item: AgendaItem) {
+        when (item.kind) {
+            AgendaItemKind.CHORE -> {
+                val chore = _uiState.value.chores.firstOrNull { it.id == item.choreId } ?: return
+                toggleChore(chore)
+            }
+            AgendaItemKind.EVENT -> {
+                val today = _uiState.value.todayAgenda.date
+                viewModelScope.launch {
+                    container.agendaStateRepository.update(today) { state ->
+                        val keys = if (item.key in state.doneEventKeys) {
+                            state.doneEventKeys - item.key
+                        } else {
+                            state.doneEventKeys + item.key
+                        }
+                        state.copy(doneEventKeys = keys)
+                    }
+                }
+            }
+        }
+    }
+
+    fun setTodayAgendaDismissed(dismissed: Boolean) {
+        val today = _uiState.value.todayAgenda.date
+        viewModelScope.launch {
+            container.agendaStateRepository.update(today) { it.copy(dismissed = dismissed) }
+        }
+    }
+
+    fun toggleChore(chore: com.familyhub.display.data.model.ChoreTask) {
+        viewModelScope.launch {
+            container.choreRepository.toggleCompletedForPeriod(chore)
+        }
+    }
+
+    fun saveChore(chore: com.familyhub.display.data.model.ChoreTask) {
+        viewModelScope.launch {
+            container.choreRepository.upsert(chore)
+        }
+    }
+
+    fun deleteChore(choreId: Long) {
+        viewModelScope.launch {
+            container.choreRepository.delete(choreId)
+        }
+    }
+
+    /**
+     * Checks whether any timed event is entering its reminder window and, if so,
+     * sets [MainUiState.activeReminderEvent] and returns the newly triggered event
+     * so the host can speak it aloud via TTS.
+     */
+    fun checkUpcomingReminders(
+        nowMillis: Long = System.currentTimeMillis(),
+        isSleeping: Boolean = false,
+    ): CalendarEvent? {
+        if (isSleeping) return null
+        val leadMs = _uiState.value.settings.reminderLeadMinutes.coerceIn(1, 120) * 60_000L
+        val graceAfterStartMs = 2 * 60_000L
+
+        for (event in reminderPoolEvents) {
+            if (event.allDay) continue
+            val key = "${event.id}-${event.startEpochMillis}"
+            if (key in announcedReminderKeys) continue
+
+            val snoozedUntil = snoozedReminderUntil[key]
+            val due = if (snoozedUntil != null) {
+                nowMillis >= snoozedUntil && nowMillis <= event.startEpochMillis + 30 * 60_000L
+            } else {
+                nowMillis >= (event.startEpochMillis - leadMs) &&
+                    nowMillis <= (event.startEpochMillis + graceAfterStartMs)
+            }
+            if (due) {
+                announcedReminderKeys += key
+                snoozedReminderUntil.remove(key)
+                _uiState.update { it.copy(activeReminderEvent = event) }
+                return event
+            }
+        }
+        return null
+    }
+
+    fun dismissReminder() {
+        _uiState.update { it.copy(activeReminderEvent = null) }
+    }
+
+    fun snoozeReminder(minutes: Int = 5) {
+        val current = _uiState.value.activeReminderEvent ?: return
+        val key = "${current.id}-${current.startEpochMillis}"
+        announcedReminderKeys.remove(key)
+        snoozedReminderUntil[key] = System.currentTimeMillis() + minutes * 60_000L
+        _uiState.update { it.copy(activeReminderEvent = null) }
+    }
+
+    fun triggerTestReminder(): CalendarEvent {
+        val sample = CalendarEvent(
+            id = -1L,
+            title = "Emma - Piano Class",
+            notes = "Bring sheet music & water bottle",
+            type = com.familyhub.display.data.model.EventType.KIDS_CLASS,
+            startEpochMillis = System.currentTimeMillis() +
+                _uiState.value.settings.reminderLeadMinutes * 60_000L,
+            allDay = false,
+        )
+        _uiState.update { it.copy(activeReminderEvent = sample) }
+        return sample
     }
 
     fun addMember(name: String) {
@@ -158,7 +482,7 @@ class MainViewModel(
                             it.copy(
                                 isSyncing = false,
                                 pendingConsentIntent = error.consentIntent,
-                                syncMessage = "Approve Google Drive access to finish syncing photos.",
+                                syncMessage = "Approve Google Calendar & Drive permissions to finish syncing.",
                             )
                         }
                     } else {

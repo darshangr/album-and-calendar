@@ -2,6 +2,8 @@ package com.familyhub.display.data.local
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import com.familyhub.display.data.model.ChoreFrequency
+import com.familyhub.display.data.model.ChoreTask
 import com.familyhub.display.data.model.ContentSource
 import com.familyhub.display.data.model.EventRecurrence
 import com.familyhub.display.data.model.EventType
@@ -40,6 +42,16 @@ data class PhotoItemEntity(
     val sortOrder: Int,
     val source: String,
     val remoteId: String?,
+)
+
+@Entity(tableName = "chores")
+data class ChoreEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val memberId: Long? = null,
+    val points: Int = 1,
+    val frequency: String = ChoreFrequency.DAILY.name,
+    val completedDates: String = "",
 )
 
 fun CalendarEventEntity.toDomain() = com.familyhub.display.data.model.CalendarEvent(
@@ -112,4 +124,28 @@ fun com.familyhub.display.data.model.PhotoItem.toEntity() = PhotoItemEntity(
     sortOrder = sortOrder,
     source = source.name,
     remoteId = remoteId,
+)
+
+fun ChoreEntity.toDomain() = ChoreTask(
+    id = id,
+    title = title,
+    memberId = memberId,
+    points = points,
+    frequency = runCatching { ChoreFrequency.valueOf(frequency) }.getOrDefault(ChoreFrequency.DAILY),
+    completedDates = if (completedDates.isBlank()) {
+        emptySet()
+    } else {
+        completedDates.split(",")
+            .mapNotNull { runCatching { java.time.LocalDate.parse(it.trim()) }.getOrNull() }
+            .toSet()
+    },
+)
+
+fun ChoreTask.toEntity() = ChoreEntity(
+    id = id,
+    title = title,
+    memberId = memberId,
+    points = points,
+    frequency = frequency.name,
+    completedDates = completedDates.map { it.toString() }.sorted().joinToString(","),
 )

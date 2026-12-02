@@ -22,6 +22,7 @@ object GoogleScopes {
     const val DRIVE_READONLY = "https://www.googleapis.com/auth/drive.readonly"
 
     val ALL = listOf(
+        CalendarScopes.CALENDAR,
         CalendarScopes.CALENDAR_READONLY,
         DRIVE_READONLY,
     )
@@ -51,6 +52,7 @@ class GoogleAuthManager(private val context: Context) {
         // We only need email + the API scopes here.
         val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
             .requestEmail()
+            .requestScopes(Scope(CalendarScopes.CALENDAR))
             .requestScopes(Scope(CalendarScopes.CALENDAR_READONLY))
             .requestScopes(Scope(GoogleScopes.DRIVE_READONLY))
             .build()
